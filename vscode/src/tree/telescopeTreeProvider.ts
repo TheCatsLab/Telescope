@@ -377,10 +377,18 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
             case ResourceNodeType.Tenant:
             case ResourceNodeType.Subscription:
             case ResourceNodeType.ResourceGroup:
-                return vscode.TreeItemCollapsibleState.Collapsed;
+                // under the active filter the groups with matches expand,
+                // so the matching resources are visible without extra clicks
+                return this.activeTreeFilter && (element.visibleMatchCount ?? 0) > 0
+                    ? vscode.TreeItemCollapsibleState.Expanded
+                    : vscode.TreeItemCollapsibleState.Collapsed;
             case ResourceNodeType.Function:
             case ResourceNodeType.WebService:
-                // expandable for the deployment slots; an app without slots just shows no children
+                // expandable for the deployment slots; an app without slots just shows no children.
+                // Under the filter an app expands when its match lives in a loaded slot
+                if (this.activeTreeFilter && element.children?.some((slot) => (slot.filterMatches?.length ?? 0) > 0)) {
+                    return vscode.TreeItemCollapsibleState.Expanded;
+                }
                 return vscode.TreeItemCollapsibleState.Collapsed;
             default:
                 return vscode.TreeItemCollapsibleState.None;
