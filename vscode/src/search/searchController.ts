@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 
 import type { TelescopeService } from "../azure/telescopeService";
 import { DetailsPanel } from "../details/detailsPanel";
-import { FilterBy, defaultFilterByOptions, filterByLabels, hasFlag } from "../filtering/filterBy";
+import { FilterBy, type FilterByValue, defaultFilterByOptions, filterByLabels, hasFlag } from "../filtering/filterBy";
 import { NodeFilter } from "../filtering/nodeFilter";
 import { NodeFilterMatcher } from "../filtering/nodeFilterMatcher";
 import type { FilterMatch } from "../filtering/nodeFilterResult";
@@ -11,6 +11,10 @@ import type { TelescopeTreeProvider } from "../tree/telescopeTreeProvider";
 
 interface SearchItem extends vscode.QuickPickItem {
     node?: ResourceNode;
+    /** A recent query this item repeats: accepting it fills the input instead of opening details */
+    historyQuery?: string;
+    /** A disabled filter scope this item enables to widen an empty search */
+    widenScope?: FilterByValue;
 }
 
 interface SearchState {
@@ -76,11 +80,15 @@ export class SearchController {
     // the cache after the cache was forgotten, or Refresh would leave a stale index
     private indexEpoch = 0;
 
+    private static readonly HISTORY_KEY = "telescope.searchHistory";
+    private static readonly HISTORY_LIMIT = 8;
+
     constructor(
         private readonly service: TelescopeService,
         private readonly provider: TelescopeTreeProvider,
         private readonly treeView: vscode.TreeView<ResourceNode>,
         private readonly extensionUri: vscode.Uri,
+        private readonly globalState: vscode.Memento,
     ) {}
 
     /** Forgets the loaded resources; the next search reloads them */
@@ -164,6 +172,24 @@ export class SearchController {
             const chosen = quickPick.selectedItems[0];
             console.log(`[Telescope] search accept: "${quickPick.value}" | items shown: ${quickPick.items.length} | chosen: ${chosen ? `"${chosen.label}"` : "none"}`);
 
+            // a recent query fills the input instead of opening anything
+            if (chosen?.historyQuery !== undefined) {
+                quickPick.value = chosen.historyQuery;
+                refilter();
+                return;
+            }
+
+            // a widen suggestion enables its scope with one click, like the VS empty state
+            if (chosen?.widenScope !== undefined) {
+                state.scopes |= chosen.widenScope;
+                if (chosen.widenScope === FilterBy.ResourceData) {
+                    vscode.workspace.getConfiguration("telescope.filter").update("searchConfigurationJson", true, vscode.ConfigurationTarget.Global);
+                }
+                this.applyTitle(quickPick, state);
+                refilter();
+                return;
+            }
+
             // placeholder rows ("Still loading…", "No matching resources") must not close the pick
             if (!chosen?.node) {
                 return;
@@ -171,6 +197,7 @@ export class SearchController {
 
             const filter = this.currentFilter(quickPick.value, state);
             accepted = true;
+            this.recordHistory(quickPick.value);
             quickPick.hide();
 
             void this.revealAndOpen(chosen.node, filter);
@@ -239,64 +266,113 @@ export class SearchController {
         const leaves = this.index ?? [];
         this.index = leaves;
 
-        const roots = await this.provider.getChildren();
+        // the live counter of the tree status line, like the "N apps loaded…" of the VS tool window
+        try {
+            const roots = await this.provider.getChildren();
 
-        if (roots.some((node) => node.type === ResourceNodeType.SignIn)) {
-            throw new Error("Telescope: sign in to Azure first (Telescope: Sign In to Azure).");
-        }
+            if (roots.some((node) => node.type === ResourceNodeType.SignIn)) {
+                throw new Error("Telescope: sign in to Azure first (Telescope: Sign In to Azure).");
+            }
 
-        for (const tenant of roots) {
-            const subscriptions = (await this.provider.getChildren(tenant))
-                .filter((node) => node.type === ResourceNodeType.Subscription);
+            for (const tenant of roots) {
+                const subscriptions = (await this.provider.getChildren(tenant))
+                    .filter((node) => node.type === ResourceNodeType.Subscription);
 
-            // one failed subscription or group must not kill the whole index build
-            await mapLimit(subscriptions, SUBSCRIPTION_CONCURRENCY, async (subscription) => {
-                let groups: ResourceNode[];
+                // one failed subscription or group must not kill the whole index build
+                await mapLimit(subscriptions, SUBSCRIPTION_CONCURRENCY, async (subscription) => {
+                    let groups: ResourceNode[];
 
-                try {
-                    groups = (await this.provider.getChildren(subscription))
-                        .filter((node) => node.type === ResourceNodeType.ResourceGroup);
-                } catch (error) {
-                    if (isAbortError(error)) {
-                        throw error;
-                    }
-                    console.warn(`[Telescope] skipping subscription "${subscription.label}"`, error);
-                    return;
-                }
-
-                await mapLimit(groups, GROUP_CONCURRENCY, async (group) => {
                     try {
-                        const apps = (await this.provider.getChildren(group))
-                            .filter((node) => this.isResourceLeaf(node));
-
-                        if (apps.length > 0) {
-                            leaves.push(...apps);
-                            onBatch?.(apps);
-                        }
+                        groups = (await this.provider.getChildren(subscription))
+                            .filter((node) => node.type === ResourceNodeType.ResourceGroup);
                     } catch (error) {
                         if (isAbortError(error)) {
                             throw error;
                         }
-                        console.warn(`[Telescope] skipping group "${group.label}"`, error);
+                        console.warn(`[Telescope] skipping subscription "${subscription.label}"`, error);
+                        return;
                     }
+
+                    await mapLimit(groups, GROUP_CONCURRENCY, async (group) => {
+                        try {
+                            const apps = (await this.provider.getChildren(group))
+                                .filter((node) => this.isResourceLeaf(node));
+
+                            if (apps.length > 0) {
+                                leaves.push(...apps);
+                                onBatch?.(apps);
+                                this.treeView.message = `${leaves.length} resources loaded…`;
+                            }
+                        } catch (error) {
+                            if (isAbortError(error)) {
+                                throw error;
+                            }
+                            console.warn(`[Telescope] skipping group "${group.label}"`, error);
+                        }
+                    });
                 });
-            });
-        }
+            }
 
-        if (epoch !== this.indexEpoch) {
-            // the cache was invalidated while building: a newer epoch owns it now,
-            // so this build returns what it has without marking the cache loaded
+            if (epoch !== this.indexEpoch) {
+                // the cache was invalidated while building: a newer epoch owns it now,
+                // so this build returns what it has without marking the cache loaded
+                return leaves;
+            }
+
+            this.indexLoaded = true;
             return leaves;
+        } finally {
+            this.treeView.message = undefined;
         }
-
-        this.indexLoaded = true;
-        return leaves;
     }
 
     private isResourceLeaf(node: ResourceNode): boolean {
         return node.type === ResourceNodeType.LogicApp
             || node.type === ResourceNodeType.Function
             || node.type === ResourceNodeType.WebService;
+    }
+
+    /**
+     * Builds the one-click suggestions for the empty search result: every disabled
+     * filter scope the user can enable to widen the search, port of the VS empty state
+     */
+    private buildWidenSuggestions(scopes: number): SearchItem[] {
+        const candidates: Array<{ label: string; flag: FilterByValue }> = [
+            { label: "Configuration JSON", flag: FilterBy.ResourceData },
+            { label: "Tag keys", flag: FilterBy.ResourceTagKeys },
+            { label: "Tag values", flag: FilterBy.ResourceTagValues },
+            { label: "Environment variable keys", flag: FilterBy.ResourceEnvironmentVariableKeys },
+            { label: "Environment variable values", flag: FilterBy.ResourceEnvironmentVariableValues },
+            { label: "Resource name", flag: FilterBy.ResourceName },
+        ];
+
+        const suggestions = candidates
+            .filter((candidate) => !hasFlag(scopes, candidate.flag))
+            .map((candidate) => ({
+                label: `No matching resources. Enable "${candidate.label}" to widen the search`,
+                widenScope: candidate.flag,
+                alwaysShow: true,
+            }));
+
+        return suggestions.length > 0
+            ? suggestions
+            : [{ label: "No matching resources", alwaysShow: true }];
+    }
+
+    private loadHistory(): string[] {
+        return this.globalState.get<string[]>(SearchController.HISTORY_KEY) ?? [];
+    }
+
+    private recordHistory(query: string): void {
+        const trimmed = query.trim();
+        if (!trimmed) {
+            return;
+        }
+
+        const next = [trimmed, ...this.loadHistory().filter((item) => item !== trimmed)]
+            .slice(0, SearchController.HISTORY_LIMIT);
+
+        void this.globalState.update(SearchController.HISTORY_KEY, next);
     }
 
     private currentFilter(value: string, state: SearchState): NodeFilter | undefined {
@@ -321,7 +397,15 @@ export class SearchController {
                 return;
             }
 
-            const items = index.slice(0, MAX_UNFILTERED_ITEMS).map((node) => this.toItem(node));
+            // the recent queries lead the empty pick, like the search history of the VS tool window
+            const history = this.loadHistory().map((query) => ({
+                label: query,
+                description: "recent",
+                iconPath: new vscode.ThemeIcon("history"),
+                historyQuery: query,
+            }));
+
+            const items = [...history, ...index.slice(0, Math.max(0, MAX_UNFILTERED_ITEMS - history.length)).map((node) => this.toItem(node))];
             if (index.length > MAX_UNFILTERED_ITEMS) {
                 items.push({
                     label: `…and ${index.length - MAX_UNFILTERED_ITEMS} more. Type to filter.`,
@@ -350,7 +434,7 @@ export class SearchController {
             ? items
             : this.indexPromise
                 ? [{ label: `Still loading the index - ${index.length} resources so far, no matches yet…`, alwaysShow: true }]
-                : [{ label: "No matching resources", alwaysShow: true }];
+                : this.buildWidenSuggestions(state.scopes);
     }
 
     private toItem(node: ResourceNode): SearchItem {

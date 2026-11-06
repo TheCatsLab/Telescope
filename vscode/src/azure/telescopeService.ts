@@ -47,6 +47,9 @@ export type WebAppKind = "function" | "web";
 /** How many per-resource detail requests run in parallel; keeps ARM from throttling with 429s */
 const DETAIL_CONCURRENCY = 12;
 
+/** Bounds the app-settings cache entry count, like the LRU cap of the C# original */
+const APP_SETTINGS_CACHE_CAPACITY = 1000;
+
 /** Strips the ARM envelope fields, leaving the resource properties bag */
 function stripEnvelope(resource: unknown): Record<string, unknown> {
     const envelope = ["id", "name", "type", "kind", "location", "tags", "identity", "extendedLocation", "systemData"];
@@ -103,6 +106,14 @@ export class TelescopeService {
     private readonly websiteClients = new Map<string, WebSiteManagementClient>();
     private readonly logicClients = new Map<string, LogicManagementClient>();
 
+    // the app settings fetched for the search scope are cached keyed by "<subscription>/<group>/<app>[#slot]" -
+    // Refresh recreates the nodes and would otherwise re-request every app's settings on the next search;
+    // the capacity bounds the entry count and the user-selected retention bounds their lifetime
+    // (caching is off by default - the settings often contain secrets), and failed fetches
+    // (null) are not cached, so they are retried; port of the ContentCacheRetention feature
+    private readonly appSettingsCache = new Map<string, { value: Record<string, string>; expiresAt: number }>();
+    private appSettingsRetentionHours = 0;
+
     /** Cancels all the loading operations that are currently in progress */
     public cancelLoading(): void {
         this.loadingSession.abort();
@@ -113,6 +124,64 @@ export class TelescopeService {
     public onLoadingChange(listener: (isLoading: boolean) => void): { dispose: () => void } {
         this.loadingListeners.add(listener);
         return { dispose: () => this.loadingListeners.delete(listener) };
+    }
+
+    /**
+     * Applies the content cache retention setting: "do not store" (0) empties the
+     * cache and stops caching, a time span re-bounds the lifetime of the cached
+     * app settings (they often contain secrets) right away
+     */
+    public applyAppSettingsRetention(hours: number): void {
+        this.appSettingsRetentionHours = hours > 0 ? hours : 0;
+
+        if (this.appSettingsRetentionHours === 0) {
+            // the secrets the user has just asked to stop storing must not outlive the change
+            this.appSettingsCache.clear();
+            return;
+        }
+
+        this.removeExpiredAppSettings(Date.now());
+    }
+
+    private cachedAppSettings(key: string): Record<string, string> | undefined {
+        const entry = this.appSettingsCache.get(key);
+        if (!entry) {
+            return undefined;
+        }
+
+        if (entry.expiresAt <= Date.now()) {
+            this.appSettingsCache.delete(key);
+            return undefined;
+        }
+
+        // refresh the recency position (the Map iterates oldest-first)
+        this.appSettingsCache.delete(key);
+        this.appSettingsCache.set(key, entry);
+        return entry.value;
+    }
+
+    private storeAppSettings(key: string, value: Record<string, string>): void {
+        if (this.appSettingsRetentionHours === 0) {
+            return;
+        }
+
+        this.appSettingsCache.set(key, { value, expiresAt: Date.now() + this.appSettingsRetentionHours * 3_600_000 });
+
+        while (this.appSettingsCache.size > APP_SETTINGS_CACHE_CAPACITY) {
+            const oldest = this.appSettingsCache.keys().next().value;
+            if (oldest === undefined) {
+                break;
+            }
+            this.appSettingsCache.delete(oldest);
+        }
+    }
+
+    private removeExpiredAppSettings(now: number): void {
+        for (const [key, entry] of this.appSettingsCache) {
+            if (entry.expiresAt <= now) {
+                this.appSettingsCache.delete(key);
+            }
+        }
     }
 
     private async trackLoad<T>(action: () => Promise<T>): Promise<T> {
@@ -236,7 +305,7 @@ export class TelescopeService {
                     tasks.push(async () => {
                         const [data, environmentVariables] = await Promise.all([
                             this.getConfigurationJsonAsync(subscription, resourceGroupName, name, abortSignal),
-                            this.getEnvironmentVariablesAsync(subscription, resourceGroupName, name, abortSignal),
+                            this.getEnvironmentVariablesAsync(subscription, resourceGroupName, name, abortSignal, `${subscription.subscriptionId}/${resourceGroupName}/${name}`),
                         ]);
 
                         return {
@@ -293,6 +362,74 @@ export class TelescopeService {
     }
 
     /**
+     * Returns the deployment slots of a web/function app with their configuration,
+     * tags and app settings; port of GetSlotsAsync of the C# original.
+     * The slots of an app are loaded lazily, when the app node is expanded.
+     */
+    public async getSlotsAsync(subscription: SubscriptionInfo, resourceGroupName: string, siteName: string, signal?: AbortSignal): Promise<AppResourceInfo[]> {
+        const client = this.websiteClient(subscription);
+        const { signal: abortSignal, dispose } = this.combined(signal);
+
+        try {
+            return await this.trackLoad(async () => {
+                const slots: AppResourceInfo[] = [];
+
+                for await (const slot of client.webApps.listSlots(resourceGroupName, siteName, { abortSignal })) {
+                    // the slot resource name is composite ("sitename/slotname"), the display name is its last segment
+                    const slotName = slot.name?.split("/").pop() ?? slot.name ?? "unknown";
+                    const environmentVariables = await this.getSlotApplicationSettingsAsync(subscription, resourceGroupName, siteName, slotName, abortSignal);
+
+                    // the Configuration JSON falls back to the environment variables
+                    // when the slot configuration cannot be retrieved
+                    const data = await this.safely(async () => {
+                        const config = await client.webApps.getConfigurationSlot(resourceGroupName, siteName, slotName, { abortSignal });
+                        return JSON.stringify(stripEnvelope(config), null, 4);
+                    }) ?? (environmentVariables ? JSON.stringify(environmentVariables, null, 4) : null);
+
+                    slots.push({
+                        name: slotName,
+                        armId: slot.id ?? "",
+                        data,
+                        tags: slot.tags ? { ...slot.tags } : null,
+                        environmentVariables,
+                    });
+                }
+
+                return slots;
+            });
+        } finally {
+            dispose();
+        }
+    }
+
+    /** Returns the app settings of a deployment slot, or null if they cannot be retrieved */
+    private async getSlotApplicationSettingsAsync(
+        subscription: SubscriptionInfo,
+        resourceGroupName: string,
+        siteName: string,
+        slotName: string,
+        abortSignal: AbortSignal,
+    ): Promise<Record<string, string> | null> {
+        const cacheKey = `${subscription.subscriptionId}/${resourceGroupName}/${siteName}#${slotName}`;
+        const cached = this.cachedAppSettings(cacheKey);
+        if (cached) {
+            return cached;
+        }
+
+        const settings = await this.safely(async () => {
+            const appSettings = await this.websiteClient(subscription).webApps.listApplicationSettingsSlot(resourceGroupName, siteName, slotName, { abortSignal });
+            return appSettings.properties ? { ...appSettings.properties } : null;
+        });
+
+        // null means the fetch failed - not caching it lets the next pass retry
+        if (settings) {
+            this.storeAppSettings(cacheKey, settings);
+        }
+
+        return settings;
+    }
+
+    /**
      * Returns the environment variables (app settings) of a web/function app,
      * or null if they cannot be retrieved
      */
@@ -301,11 +438,25 @@ export class TelescopeService {
         resourceGroupName: string,
         appName: string,
         abortSignal: AbortSignal,
+        cacheKey?: string,
     ): Promise<Record<string, string> | null> {
-        return this.safely(async () => {
+        if (cacheKey) {
+            const cached = this.cachedAppSettings(cacheKey);
+            if (cached) {
+                return cached;
+            }
+        }
+
+        const settings = await this.safely(async () => {
             const appSettings = await this.websiteClient(subscription).webApps.listApplicationSettings(resourceGroupName, appName, { abortSignal });
             return appSettings.properties ? { ...appSettings.properties } : null;
         });
+
+        if (settings && cacheKey) {
+            this.storeAppSettings(cacheKey, settings);
+        }
+
+        return settings;
     }
 
     /** Runs the action, converting any failure into null; a user cancellation still propagates */

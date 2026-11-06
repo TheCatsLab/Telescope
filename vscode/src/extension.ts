@@ -17,7 +17,20 @@ export function activate(context: vscode.ExtensionContext): void {
         canSelectMany: true,
         showCollapseAll: true,
     });
-    const search = new SearchController(service, provider, treeView, context.extensionUri);
+    const search = new SearchController(service, provider, treeView, context.extensionUri, context.globalState);
+
+    // the app-settings cache retention; "do not store" (0, the default) keeps the secrets out of the memory
+    const applyAppSettingsRetention = () => {
+        service.applyAppSettingsRetention(
+            vscode.workspace.getConfiguration("telescope.cache").get<number>("appSettingsRetention", 0) ?? 0,
+        );
+    };
+    applyAppSettingsRetention();
+    const retentionSubscription = vscode.workspace.onDidChangeConfiguration((event) => {
+        if (event.affectsConfiguration("telescope.cache.appSettingsRetention")) {
+            applyAppSettingsRetention();
+        }
+    });
 
     // the cancel button of the view title is only visible while something is loading
     const loadingSubscription = service.onLoadingChange((isLoading) => {
@@ -104,7 +117,7 @@ export function activate(context: vscode.ExtensionContext): void {
         provider.refresh(node);
     });
 
-    context.subscriptions.push(treeView, loadingSubscription);
+    context.subscriptions.push(treeView, loadingSubscription, retentionSubscription);
 }
 
 export function deactivate(): void {

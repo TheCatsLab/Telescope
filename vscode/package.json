@@ -170,6 +170,27 @@
           "type": "boolean",
           "default": false,
           "description": "Search inside the resource Configuration JSON as well. Slower: the whole configuration of every resource is scanned."
+        },
+        "telescope.cache.appSettingsRetention": {
+          "type": "number",
+          "enum": [
+            0,
+            1,
+            3,
+            6,
+            12,
+            24
+          ],
+          "enumDescriptions": [
+            "Do not store (default)",
+            "1 hour",
+            "3 hours",
+            "6 hours",
+            "12 hours",
+            "24 hours"
+          ],
+          "default": 0,
+          "description": "How long fetched app settings (environment variables) stay cached, speeding up searches after a refresh. They often contain secrets, so caching is off by default."
         }
       }
     }

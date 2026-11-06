@@ -7,16 +7,18 @@ If you have a lot of Azure resources, Telescope makes it easier to find the one 
 ## Features
 
 ### Search and filtering
-- `Telescope: Search Resources` (or **Alt+Shift+T**) opens a live search over all your subscriptions
+- `Telescope: Search Resources` (or **Alt+Shift+T**) opens a live search over all your subscriptions — the pick opens instantly and streams results in while the resources load (the tree shows a live `N resources loaded…` counter)
 - Filter by **resource name, tags and environment variables (app settings)**; add the **Configuration JSON** scope in the filter (`$(filter)`) button when you need to search inside the configuration itself
 - **Literal text by default**; toggle `.*` for regular expressions — a broken regex safely falls back to a literal search
 - Match counters per scope next to every result (`name ×1 · tag keys ×2`), mirrored as badges on the details tabs
 - Accept a result to reveal it in the tree and open its details
+- **Recent searches** are remembered and offered at the top of an empty search
+- An empty result suggests the **disabled scopes that could widen the search** — enabling one takes a single Enter
 
 ### Resources
 - **Logic Apps, App Services and Function Apps** grouped by tenant, subscription and resource group
+- **Deployment slots** are child nodes of App Services and Function Apps — expand an app to load them, with configuration, tags and app settings per slot (the Configuration JSON falls back to the app settings when the slot configuration is unavailable)
 - App settings are shown **masked by default** — reveal them with *Show values*
-- Deployment slots are on the roadmap (they ship as child nodes, like in the Visual Studio extension)
 
 ### Details pane
 - **Configuration JSON**, **Tags** and **Environment variables** tabs with match-count badges
@@ -43,6 +45,7 @@ then run `Telescope: Sign In to Azure` (or just refresh the tree). If the CLI is
 | `telescope.filter.useRegex` | `false` | Treat the search text as a regular expression instead of literal text |
 | `telescope.filter.matchCase` | `false` | Match the search text case-sensitively |
 | `telescope.filter.searchConfigurationJson` | `false` | Search inside the resource Configuration JSON as well (slower) |
+| `telescope.cache.appSettingsRetention` | `0` (off) | How long fetched app settings stay cached, speeding up searches after a refresh. They often contain secrets, so caching is off by default (0 / 1 / 3 / 6 / 12 / 24 hours) |
 
 The filter buttons in the search update these settings, so your toggles stick between sessions — like the Visual Studio extension.
 
@@ -58,9 +61,8 @@ npm test          # the filter engine suite (a port of the xUnit tests)
 Press **F5** to launch the Extension Development Host, or `npm run package` to produce a `.vsix`.
 
 ## Roadmap
-- Deployment slots as child nodes (configuration, tags and app settings per slot)
-- Search history
 - Match highlighting in the details pane
+- Searching the deployment slots of expanded apps
 
 ## License
 [MIT](LICENSE) — © The Cats Dev Lab

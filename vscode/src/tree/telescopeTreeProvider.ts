@@ -80,8 +80,13 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
                 case ResourceNodeType.ResourceGroup:
                     element.children = await this.loadApps(element);
                     break;
+                case ResourceNodeType.Function:
+                case ResourceNodeType.WebService:
+                    // the deployment slots are loaded lazily, on the first expand of the app node
+                    element.children = await this.loadSlots(element);
+                    break;
                 default:
-                    // resource leaves have no children in the MVP (slots come next)
+                    // Logic Apps have no slots; slot leaves have no children
                     element.children = [];
                     break;
             }
@@ -218,6 +223,29 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
         return nodes;
     }
 
+    private async loadSlots(app: ResourceNode): Promise<ResourceNode[]> {
+        const group = app.parent!;
+        const subscription = group.parent!;
+        const subscriptionInfo: SubscriptionInfo = {
+            subscriptionId: subscription.id,
+            displayName: subscription.label,
+            tenantId: subscription.tenantId ?? "",
+        };
+
+        const slots = await this.service.getSlotsAsync(subscriptionInfo, group.id, app.id);
+
+        return slots.map((slot) => {
+            const node = new ResourceNode(slot.name, ResourceNodeType.DeploymentSlot);
+            node.armId = slot.armId;
+            node.data = slot.data;
+            node.tags = slot.tags;
+            node.environmentVariables = slot.environmentVariables;
+            node.tenantId = app.tenantId;
+            node.parent = app;
+            return node;
+        });
+    }
+
     private appNode(app: AppResourceInfo, type: ResourceNodeType, group: ResourceNode): ResourceNode {
         const node = new ResourceNode(app.name, type);
         node.armId = app.armId;
@@ -238,7 +266,8 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
     private isResourceLeaf(element: ResourceNode): boolean {
         return element.type === ResourceNodeType.LogicApp
             || element.type === ResourceNodeType.Function
-            || element.type === ResourceNodeType.WebService;
+            || element.type === ResourceNodeType.WebService
+            || element.type === ResourceNodeType.DeploymentSlot;
     }
 
     private collapsibleStateOf(element: ResourceNode): vscode.TreeItemCollapsibleState {
@@ -246,6 +275,10 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
             case ResourceNodeType.Tenant:
             case ResourceNodeType.Subscription:
             case ResourceNodeType.ResourceGroup:
+                return vscode.TreeItemCollapsibleState.Collapsed;
+            case ResourceNodeType.Function:
+            case ResourceNodeType.WebService:
+                // expandable for the deployment slots; an app without slots just shows no children
                 return vscode.TreeItemCollapsibleState.Collapsed;
             default:
                 return vscode.TreeItemCollapsibleState.None;
@@ -266,6 +299,11 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
                 return icon("Function-Apps.svg");
             case ResourceNodeType.WebService:
                 return icon("App-Services.svg");
+            case ResourceNodeType.DeploymentSlot:
+                // a slot wears the icon of its parent app
+                return element.parent?.type === ResourceNodeType.Function
+                    ? icon("Function-Apps.svg")
+                    : icon("App-Services.svg");
             case ResourceNodeType.SignIn:
                 return new vscode.ThemeIcon("sign-in");
             case ResourceNodeType.Error:
