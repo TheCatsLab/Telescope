@@ -8,6 +8,8 @@ import { SearchController } from "./search/searchController";
 import { TelescopeTreeProvider } from "./tree/telescopeTreeProvider";
 
 export function activate(context: vscode.ExtensionContext): void {
+    console.log("[Telescope] extension is active");
+
     const service = new TelescopeService();
     const provider = new TelescopeTreeProvider(service, context.extensionUri);
     const treeView = vscode.window.createTreeView("telescopeResources", {
@@ -15,7 +17,7 @@ export function activate(context: vscode.ExtensionContext): void {
         canSelectMany: true,
         showCollapseAll: true,
     });
-    const search = new SearchController(provider, treeView, context.extensionUri);
+    const search = new SearchController(service, provider, treeView, context.extensionUri);
 
     // the cancel button of the view title is only visible while something is loading
     const loadingSubscription = service.onLoadingChange((isLoading) => {

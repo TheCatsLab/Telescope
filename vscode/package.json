@@ -186,6 +186,7 @@
   },
   "dependencies": {
     "@azure/arm-appservice": "^13.0.0",
+    "@azure/arm-logic": "^8.2.0",
     "@azure/arm-resources": "^5.2.0",
     "@azure/arm-resources-subscriptions": "^2.0.0",
     "@azure/identity": "^4.4.0"

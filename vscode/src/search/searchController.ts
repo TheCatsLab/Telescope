@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 
+import type { TelescopeService } from "../azure/telescopeService";
 import { DetailsPanel } from "../details/detailsPanel";
 import { FilterBy, defaultFilterByOptions, filterByLabels, hasFlag } from "../filtering/filterBy";
 import { NodeFilter } from "../filtering/nodeFilter";
@@ -21,13 +22,50 @@ interface SearchState {
 /** How many items are listed for an empty query; typing filters the whole index */
 const MAX_UNFILTERED_ITEMS = 200;
 
+/** How many subscriptions load in parallel while building the search index */
+const SUBSCRIPTION_CONCURRENCY = 3;
+
+/** How many resource groups load in parallel within a subscription */
+const GROUP_CONCURRENCY = 3;
+
+/**
+ * Runs the actions over the items with a bounded worker pool;
+ * surfaces the first error after all workers settle.
+ */
+async function mapLimit<T>(items: readonly T[], limit: number, action: (item: T) => Promise<void>): Promise<void> {
+    let next = 0;
+    let failure: unknown;
+
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+        while (next < items.length) {
+            const item = items[next++];
+            try {
+                await action(item);
+            } catch (error) {
+                failure ??= error;
+            }
+        }
+    });
+
+    await Promise.all(workers);
+
+    if (failure) {
+        throw failure;
+    }
+}
+
 /**
  * The Telescope search: a QuickPick that live-filters the loaded resource
  * index with the ported NodeFilter engine, mirroring the search box of the
  * Visual Studio tool window (literal by default, `.*` regex toggle, scopes).
+ *
+ * The pick opens immediately and streams results in while the index loads
+ * in the background (subscriptions and resource groups load in parallel);
+ * hiding the pick cancels the loading session.
  */
 export class SearchController {
     private index: ResourceNode[] | undefined;
+    private indexLoaded = false;
     private indexPromise: Promise<ResourceNode[]> | undefined;
 
     // bumped by invalidate(): an index build in flight must not write its result into
@@ -35,6 +73,7 @@ export class SearchController {
     private indexEpoch = 0;
 
     constructor(
+        private readonly service: TelescopeService,
         private readonly provider: TelescopeTreeProvider,
         private readonly treeView: vscode.TreeView<ResourceNode>,
         private readonly extensionUri: vscode.Uri,
@@ -44,24 +83,18 @@ export class SearchController {
     public invalidate(): void {
         this.indexEpoch++;
         this.index = undefined;
+        this.indexLoaded = false;
         // a build already in flight keeps serving its own caller but is not reused
         // and, thanks to the epoch check in buildIndex, does not fill the cache
         this.indexPromise = undefined;
+        // stop the loads of the abandoned build; the next build uses a fresh session
+        this.service.cancelLoading();
     }
 
     public async showSearch(): Promise<void> {
-        let index: ResourceNode[];
-
-        try {
-            index = await this.ensureIndex();
-        } catch (error) {
-            vscode.window.showWarningMessage(error instanceof Error ? error.message : String(error));
-            return;
-        }
-
-        if (index.length === 0) {
-            vscode.window.showInformationMessage("Telescope: no Logic Apps, App Services or Function Apps were found.");
-            return;
+        if (!(this.index ?? []).length && !this.indexLoaded) {
+            // no index yet - it will be streamed in below
+            this.index = [];
         }
 
         const config = vscode.workspace.getConfiguration("telescope.filter");
@@ -73,10 +106,9 @@ export class SearchController {
         };
 
         const quickPick = vscode.window.createQuickPick<SearchItem>();
-        quickPick.placeholder = "Search resources by name, tags, environment variables…";
+        quickPick.placeholder = "Loading resources…";
         quickPick.matchOnDescription = false;
         quickPick.matchOnDetail = false;
-        quickPick.ignoreFocusOut = false;
         quickPick.buttons = [
             scopesButton,
             regexButton,
@@ -84,14 +116,21 @@ export class SearchController {
         ];
         this.applyTitle(quickPick, state);
 
-        let debounce: ReturnType<typeof setTimeout> | undefined;
+        const currentIndex = (): ResourceNode[] => this.index ?? [];
 
+        let debounce: ReturnType<typeof setTimeout> | undefined;
         const refilter = () => {
             if (debounce) {
                 clearTimeout(debounce);
             }
-            debounce = setTimeout(() => this.applyFilter(quickPick, index, state), 100);
+            debounce = setTimeout(() => this.applyFilter(quickPick, currentIndex(), state), 100);
         };
+
+        const updateCount = () => {
+            quickPick.placeholder = `Search across ${currentIndex().length} loaded resources…`;
+        };
+
+        let accepted = false;
 
         quickPick.onDidChangeValue(refilter);
         quickPick.onDidTriggerButton((button) => {
@@ -120,102 +159,109 @@ export class SearchController {
         quickPick.onDidAccept(() => {
             const chosen = quickPick.selectedItems[0];
             const filter = this.currentFilter(quickPick.value, state);
+            accepted = true;
             quickPick.hide();
 
             if (chosen?.node) {
                 void this.revealAndOpen(chosen.node, filter);
             }
         });
-        quickPick.onDidHide(() => quickPick.dispose());
+        quickPick.onDidHide(() => {
+            quickPick.dispose();
 
-        this.applyFilter(quickPick, index, state);
+            // Esc while the index is still loading cancels the loading session
+            if (!accepted && this.indexPromise) {
+                this.service.cancelLoading();
+            }
+        });
+
+        this.applyFilter(quickPick, currentIndex(), state);
+        quickPick.busy = true;
         quickPick.show();
+
+        void this.ensureIndex((batch) => {
+            updateCount();
+            refilter();
+        })
+            .then(() => {
+                quickPick.busy = false;
+                updateCount();
+                refilter();
+            })
+            .catch((error) => {
+                quickPick.busy = false;
+                quickPick.placeholder = error instanceof Error && error.name === "AbortError"
+                    ? `Loading cancelled - ${currentIndex().length} resources are searchable`
+                    : "Loading failed or was cancelled - searching what was loaded";
+            });
     }
 
-    private async ensureIndex(): Promise<ResourceNode[]> {
-        if (this.index) {
+    private async ensureIndex(onBatch?: (batch: ResourceNode[]) => void): Promise<ResourceNode[]> {
+        if (this.indexLoaded && this.index) {
             return this.index;
         }
 
-        if (!this.indexPromise) {
-            const build = this.buildIndex().finally(() => {
-                // invalidate may have started a newer build - only forget our own memo
-                if (this.indexPromise === build) {
-                    this.indexPromise = undefined;
-                }
-            });
-            this.indexPromise = build;
+        if (this.indexPromise) {
+            return this.indexPromise;
         }
 
-        return this.indexPromise;
+        const build = this.buildIndex(onBatch);
+        this.indexPromise = build;
+        // a finished build clears only its own memo, never a newer one
+        build.finally(() => {
+            if (this.indexPromise === build) {
+                this.indexPromise = undefined;
+            }
+        }).catch(() => undefined);
+
+        return build;
     }
 
     /**
      * Loads the whole resource tree through the tree provider, so the index
      * nodes are the real tree nodes: search results can be revealed directly.
+     * Subscriptions and resource groups load in parallel pools; every loaded
+     * group is streamed to the QuickPick via {@link onBatch}.
      */
-    private async buildIndex(): Promise<ResourceNode[]> {
+    private async buildIndex(onBatch?: (batch: ResourceNode[]) => void): Promise<ResourceNode[]> {
         const epoch = this.indexEpoch;
+        const leaves = this.index ?? [];
+        this.index = leaves;
+
         const roots = await this.provider.getChildren();
 
         if (roots.some((node) => node.type === ResourceNodeType.SignIn)) {
             throw new Error("Telescope: sign in to Azure first (Telescope: Sign In to Azure).");
         }
 
-        const controller = new AbortController();
+        for (const tenant of roots) {
+            const subscriptions = (await this.provider.getChildren(tenant))
+                .filter((node) => node.type === ResourceNodeType.Subscription);
 
-        return vscode.window.withProgress(
-            {
-                location: vscode.ProgressLocation.Notification,
-                title: "Telescope: loading resources…",
-                cancellable: true,
-            },
-            async (progress, token) => {
-                token.onCancellationRequested(() => controller.abort());
-                const leaves: ResourceNode[] = [];
+            await mapLimit(subscriptions, SUBSCRIPTION_CONCURRENCY, async (subscription) => {
+                const groups = (await this.provider.getChildren(subscription))
+                    .filter((node) => node.type === ResourceNodeType.ResourceGroup);
 
-                for (const tenant of roots) {
-                    if (controller.signal.aborted) {
-                        break;
+                await mapLimit(groups, GROUP_CONCURRENCY, async (group) => {
+                    const apps = (await this.provider.getChildren(group))
+                        .filter((node) => this.isResourceLeaf(node));
+
+                    if (apps.length > 0) {
+                        leaves.push(...apps);
+                        onBatch?.(apps);
                     }
+                });
+            });
+        }
 
-                    progress.report({ message: tenant.label });
+        if (epoch !== this.indexEpoch) {
+            // the cache was invalidated while building: a newer epoch owns it now,
+            // so this build returns what it has without marking the cache loaded
+            return leaves;
+        }
 
-                    const subscriptions = (await this.provider.getChildren(tenant))
-                        .filter((node) => node.type === ResourceNodeType.Subscription);
-
-                    for (const subscription of subscriptions) {
-                        if (controller.signal.aborted) {
-                            break;
-                        }
-
-                        progress.report({ message: `${tenant.label} › ${subscription.label}` });
-
-                        const groups = (await this.provider.getChildren(subscription))
-                            .filter((node) => node.type === ResourceNodeType.ResourceGroup);
-
-                        for (const group of groups) {
-                            if (controller.signal.aborted) {
-                                break;
-                            }
-
-                            progress.report({ message: `${subscription.label} › ${group.label}` });
-
-                            const apps = (await this.provider.getChildren(group))
-                                .filter((node) => this.isResourceLeaf(node));
-
-                            leaves.push(...apps);
-                        }
-                    }
-                }
-
-                // the cache is only filled by the build of the current epoch
-                if (epoch === this.indexEpoch) {
-                    this.index = leaves;
-                }
-                return leaves;
-            },
-        );
+        this.indexLoaded = true;
+        return leaves;
     }
 
     private isResourceLeaf(node: ResourceNode): boolean {
@@ -241,6 +287,11 @@ export class SearchController {
         const filter = this.currentFilter(quickPick.value, state);
 
         if (!filter) {
+            if (index.length === 0) {
+                quickPick.items = [{ label: "Loading resource index…", alwaysShow: true }];
+                return;
+            }
+
             const items = index.slice(0, MAX_UNFILTERED_ITEMS).map((node) => this.toItem(node));
             if (index.length > MAX_UNFILTERED_ITEMS) {
                 items.push({
