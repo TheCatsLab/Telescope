@@ -83,6 +83,9 @@ export class SearchController {
     private static readonly HISTORY_KEY = "telescope.searchHistory";
     private static readonly HISTORY_LIMIT = 8;
 
+    /** The last accepted query: reopening the pick prefills it and the tree keeps its filter */
+    private lastQuery: string | undefined;
+
     constructor(
         private readonly service: TelescopeService,
         private readonly provider: TelescopeTreeProvider,
@@ -119,8 +122,12 @@ export class SearchController {
 
         const quickPick = vscode.window.createQuickPick<SearchItem>();
         quickPick.placeholder = "Loading resources…";
+        // the extension filters the items itself; every result carries alwaysShow,
+        // so the built-in fuzzy matching on labels cannot hide results whose
+        // match lives in tags or environment values rather than in the name
         quickPick.matchOnDescription = false;
         quickPick.matchOnDetail = false;
+        quickPick.value = this.lastQuery ?? "";
         quickPick.buttons = [
             scopesButton,
             regexButton,
@@ -169,7 +176,7 @@ export class SearchController {
             refilter();
         });
         quickPick.onDidAccept(() => {
-            const chosen = quickPick.selectedItems[0];
+            const chosen = quickPick.selectedItems[0] ?? quickPick.activeItems[0];
             console.log(`[Telescope] search accept: "${quickPick.value}" | items shown: ${quickPick.items.length} | chosen: ${chosen ? `"${chosen.label}"` : "none"}`);
 
             // a recent query fills the input instead of opening anything
@@ -198,6 +205,7 @@ export class SearchController {
             const filter = this.currentFilter(quickPick.value, state);
             accepted = true;
             this.recordHistory(quickPick.value);
+            this.lastQuery = quickPick.value;
             quickPick.hide();
 
             void this.revealAndOpen(chosen.node, filter);
@@ -205,9 +213,16 @@ export class SearchController {
         quickPick.onDidHide(() => {
             quickPick.dispose();
 
-            // Esc while the index is still loading cancels the loading session
-            if (!accepted && this.indexPromise) {
-                this.service.cancelLoading();
+            // Esc (no accepted result) clears the query and the tree filter,
+            // like Esc in the VS search box; the loading session cancels as well
+            if (!accepted) {
+                this.lastQuery = undefined;
+                this.provider.applyTreeFilter(undefined);
+                this.treeView.message = undefined;
+
+                if (this.indexPromise) {
+                    this.service.cancelLoading();
+                }
             }
         });
 
@@ -435,6 +450,16 @@ export class SearchController {
             : this.indexPromise
                 ? [{ label: `Still loading the index - ${index.length} resources so far, no matches yet…`, alwaysShow: true }]
                 : this.buildWidenSuggestions(state.scopes);
+
+        // the tree mirrors the query: non-matching nodes hide, badges show the match counts
+        this.provider.applyTreeFilter(filter);
+
+        if (filter && this.indexLoaded) {
+            const matchCount = items.reduce((total, item) => total + (item.node ? 1 : 0), 0);
+            this.treeView.message = `${matchCount} of ${index.length} resources match "${quickPick.value}"`;
+        } else if (!filter && !this.indexPromise) {
+            this.treeView.message = undefined;
+        }
     }
 
     private toItem(node: ResourceNode): SearchItem {
@@ -446,6 +471,7 @@ export class SearchController {
             label: node.label,
             description: [subscription, resourceGroup].filter(Boolean).join("  ›  "),
             iconPath: this.iconOf(node),
+            alwaysShow: true,
         };
     }
 

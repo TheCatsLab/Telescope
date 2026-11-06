@@ -1,3 +1,5 @@
+import type { FilterMatch } from "../filtering/nodeFilterResult";
+
 /**
  * Port of src/Core/Enums/ResourceNodeType.cs
  */
@@ -49,6 +51,12 @@ export class ResourceNode {
 
     /** Child nodes; undefined means "not loaded yet" */
     public children: ResourceNode[] | undefined;
+
+    /** Results of the active tree filter applied to this node (transient, the port of the C# FilterMatches) */
+    public filterMatches?: FilterMatch[];
+
+    /** How many descendant resources match the active filter (container nodes only, transient) */
+    public visibleMatchCount?: number;
 
     /** Set when the last children load failed; the tree shows a retry item */
     public loadFailed = false;

@@ -8,9 +8,10 @@ If you have a lot of Azure resources, Telescope makes it easier to find the one 
 
 ### Search and filtering
 - `Telescope: Search Resources` (or **Alt+Shift+T**) opens a live search over all your subscriptions — the pick opens instantly and streams results in while the resources load (the tree shows a live `N resources loaded…` counter)
+- **The tree filters as you type**, like the VS tool window: non-matching nodes hide, matching ones wear match-count badges (`name ×1 · tag keys ×2`), group nodes show the number of matching descendants, and the view header shows `N of M resources match "…"`; Enter keeps the filter, Esc clears it
 - Filter by **resource name, tags and environment variables (app settings)**; add the **Configuration JSON** scope in the filter (`$(filter)`) button when you need to search inside the configuration itself
 - **Literal text by default**; toggle `.*` for regular expressions — a broken regex safely falls back to a literal search
-- Match counters per scope next to every result (`name ×1 · tag keys ×2`), mirrored as badges on the details tabs
+- Match counters per scope next to every result, mirrored as badges on the details tabs
 - Accept a result to reveal it in the tree and open its details
 - **Recent searches** are remembered and offered at the top of an empty search
 - An empty result suggests the **disabled scopes that could widen the search** — enabling one takes a single Enter

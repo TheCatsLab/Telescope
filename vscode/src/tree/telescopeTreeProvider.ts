@@ -2,6 +2,9 @@ import * as vscode from "vscode";
 
 import { TelescopeService, type AppResourceInfo, type SubscriptionInfo, type TenantInfo } from "../azure/telescopeService";
 import { isAuthenticated } from "../azure/auth";
+import { filterByLabels } from "../filtering/filterBy";
+import type { NodeFilter } from "../filtering/nodeFilter";
+import { NodeFilterMatcher } from "../filtering/nodeFilterMatcher";
 import { ResourceNode, ResourceNodeType } from "../models/resourceNode";
 
 /**
@@ -14,6 +17,11 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
     public readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
 
     private roots: ResourceNode[] | undefined;
+
+    // the tree filter driven by the search: non-matching nodes hide,
+    // the matching ones wear match-count badges, like the VS tool window
+    private activeTreeFilter: NodeFilter | undefined;
+    private activeFilterKey: string | undefined;
 
     constructor(
         private readonly service: TelescopeService,
@@ -31,6 +39,16 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
             item.description = element.id;
         } else if (element.type === ResourceNodeType.Subscription) {
             item.description = element.id;
+        }
+
+        // the match-count badges of the active tree filter, like the counters on the VS tree nodes
+        if (this.activeTreeFilter) {
+            if (this.isResourceLeaf(element) && element.filterMatches && element.filterMatches.length > 0) {
+                const badges = element.filterMatches.map((match) => `${filterByLabels[match.by]} ×${match.count}`).join("  ·  ");
+                item.description = item.description ? `${item.description}  ·  ${badges}` : badges;
+            } else if (this.isContainerNode(element) && element.visibleMatchCount) {
+                item.description = `${item.description ? `${item.description}  ·  ` : ""}${element.visibleMatchCount} matches`;
+            }
         }
 
         if (this.isResourceLeaf(element)) {
@@ -63,7 +81,7 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
     public async getChildren(element?: ResourceNode): Promise<ResourceNode[]> {
         try {
             if (!element) {
-                return this.getRoots();
+                return this.filterNodes(await this.getRoots());
             }
 
             if (element.children !== undefined) {
@@ -92,7 +110,7 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
             }
 
             element.loadFailed = false;
-            return element.children;
+            return this.filterNodes(element.children);
         } catch (error) {
             if (error instanceof Error && error.name === "AbortError") {
                 // the loading has been cancelled by the user
@@ -125,6 +143,85 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
         }
 
         this._onDidChangeTreeData.fire(node);
+    }
+
+    /**
+     * Applies the search filter to the tree: the non-matching nodes hide and the
+     * matching ones show match-count badges, like the filtered tree of the VS
+     * tool window. An undefined filter shows everything again.
+     */
+    public applyTreeFilter(filter: NodeFilter | undefined): void {
+        const key = filter
+            ? `${filter.searchText}|${filter.filterByOptions}|${filter.ignoreCase ? "i" : ""}|${filter.isRegex ? "re" : ""}`
+            : undefined;
+
+        if (key === this.activeFilterKey) {
+            return; // the same filter is already applied
+        }
+
+        this.activeTreeFilter = filter;
+        this.activeFilterKey = key;
+        this._onDidChangeTreeData.fire(undefined);
+    }
+
+    /** Filters the loaded children by the active tree filter */
+    private filterNodes(nodes: ResourceNode[]): ResourceNode[] {
+        if (!this.activeTreeFilter) {
+            return nodes;
+        }
+
+        return nodes.filter((node) => this.passesTreeFilter(node));
+    }
+
+    private passesTreeFilter(node: ResourceNode): boolean {
+        // resources and slots match by their own content
+        if (this.isResourceLeaf(node)) {
+            const own = NodeFilterMatcher.matchesCount(node.id, node.data, node.tags, node.environmentVariables, this.activeTreeFilter!);
+            node.filterMatches = own.matches;
+
+            if (own.success) {
+                return true;
+            }
+
+            // an app also passes through a matching loaded slot (slots load on expand, like in VS)
+            if (node.children === undefined) {
+                return false;
+            }
+
+            const matchingSlots = node.children.filter((child) => this.passesTreeFilter(child));
+
+            if (matchingSlots.length > 0) {
+                node.filterMatches = matchingSlots.flatMap((slot) => slot.filterMatches ?? []);
+                return true;
+            }
+
+            return false;
+        }
+
+        // containers stay visible while their children are not loaded yet;
+        // after the load they vanish when nothing inside matches
+        if (node.children === undefined) {
+            return true;
+        }
+
+        const visibleChildren = node.children.filter((child) => this.passesTreeFilter(child));
+        node.visibleMatchCount = this.countVisibleMatches(visibleChildren);
+        return visibleChildren.length > 0;
+    }
+
+    private countVisibleMatches(visibleChildren: ResourceNode[]): number {
+        return visibleChildren.reduce((total, child) => {
+            if (this.isResourceLeaf(child)) {
+                return total + 1;
+            }
+            return total + (child.visibleMatchCount ?? 0);
+        }, 0);
+    }
+
+    private isContainerNode(node: ResourceNode): boolean {
+        return node.type === ResourceNodeType.Tenant
+            || node.type === ResourceNodeType.Subscription
+            || node.type === ResourceNodeType.ResourceGroup;
     }
 
     /**
