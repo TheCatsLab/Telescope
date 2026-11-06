@@ -5,7 +5,6 @@ import { DetailsPanel } from "../details/detailsPanel";
 import { FilterBy, type FilterByValue, defaultFilterByOptions, filterByLabels, hasFlag } from "../filtering/filterBy";
 import { NodeFilter } from "../filtering/nodeFilter";
 import { NodeFilterMatcher } from "../filtering/nodeFilterMatcher";
-import type { FilterMatch } from "../filtering/nodeFilterResult";
 import { ResourceNode, ResourceNodeType } from "../models/resourceNode";
 import type { TelescopeTreeProvider } from "../tree/telescopeTreeProvider";
 
@@ -534,11 +533,7 @@ export class SearchController {
             // the node might not be revealable (e.g. a filtered tree) - the details still open
         }
 
-        const matches: FilterMatch[] | undefined = filter
-            ? NodeFilterMatcher.matchesCount(node.id, node.data, node.tags, node.environmentVariables, filter).matches
-            : undefined;
-
-        DetailsPanel.open(node, matches, this.extensionUri);
+        DetailsPanel.open(node, filter, this.extensionUri);
         console.log(`[Telescope] opened the details of "${node.label}"`);
     }
 }

@@ -23,6 +23,8 @@ If you have a lot of Azure resources, Telescope makes it easier to find the one 
 
 ### Details pane
 - **Configuration JSON**, **Tags** and **Environment variables** tabs with match-count badges
+- **Found values are highlighted** in every tab, with the colors of the VS Code find-widget; the Configuration JSON also shows **clickable hit marks next to the scrollbar** (each mark jumps to its line), like the AvalonEdit marks of the Visual Studio extension
+- Masked environment values stay unhighlighted until revealed — the marks cannot leak secret positions
 - Copy the resource name, the full **ARM ID** or the configuration; multi-select tree nodes and copy the whole list
 - Open the resource in the Azure portal
 
@@ -62,7 +64,6 @@ npm test          # the filter engine suite (a port of the xUnit tests)
 Press **F5** to launch the Extension Development Host, or `npm run package` to produce a `.vsix`.
 
 ## Roadmap
-- Match highlighting in the details pane
 - Searching the deployment slots of expanded apps
 
 ## License

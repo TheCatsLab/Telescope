@@ -68,7 +68,7 @@ export function activate(context: vscode.ExtensionContext): void {
     register("telescope.openDetails", (node?: ResourceNode) => {
         const target = singleTarget(node);
         if (target) {
-            DetailsPanel.open(target, undefined, context.extensionUri);
+            DetailsPanel.open(target, provider.activeFilter, context.extensionUri);
         }
     });
 

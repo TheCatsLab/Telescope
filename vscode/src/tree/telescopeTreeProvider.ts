@@ -145,6 +145,11 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
         this._onDidChangeTreeData.fire(node);
     }
 
+    /** The filter the search has applied to the tree; the details pane uses it for highlighting */
+    public get activeFilter(): NodeFilter | undefined {
+        return this.activeTreeFilter;
+    }
+
     /**
      * Applies the search filter to the tree: the non-matching nodes hide and the
      * matching ones show match-count badges, like the filtered tree of the VS
