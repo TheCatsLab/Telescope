@@ -28,6 +28,10 @@ const SUBSCRIPTION_CONCURRENCY = 3;
 /** How many resource groups load in parallel within a subscription */
 const GROUP_CONCURRENCY = 3;
 
+function isAbortError(error: unknown): boolean {
+    return error instanceof Error && error.name === "AbortError";
+}
+
 /**
  * Runs the actions over the items with a bounded worker pool;
  * surfaces the first error after all workers settle.
@@ -158,13 +162,18 @@ export class SearchController {
         });
         quickPick.onDidAccept(() => {
             const chosen = quickPick.selectedItems[0];
+            console.log(`[Telescope] search accept: "${quickPick.value}" | items shown: ${quickPick.items.length} | chosen: ${chosen ? `"${chosen.label}"` : "none"}`);
+
+            // placeholder rows ("Still loading…", "No matching resources") must not close the pick
+            if (!chosen?.node) {
+                return;
+            }
+
             const filter = this.currentFilter(quickPick.value, state);
             accepted = true;
             quickPick.hide();
 
-            if (chosen?.node) {
-                void this.revealAndOpen(chosen.node, filter);
-            }
+            void this.revealAndOpen(chosen.node, filter);
         });
         quickPick.onDidHide(() => {
             quickPick.dispose();
@@ -190,9 +199,11 @@ export class SearchController {
             })
             .catch((error) => {
                 quickPick.busy = false;
+                console.error("[Telescope] index build failed", error);
+
                 quickPick.placeholder = error instanceof Error && error.name === "AbortError"
                     ? `Loading cancelled - ${currentIndex().length} resources are searchable`
-                    : "Loading failed or was cancelled - searching what was loaded";
+                    : `Loading failed (${error instanceof Error ? error.message : String(error)}) - searching what was loaded`;
             });
     }
 
@@ -238,17 +249,35 @@ export class SearchController {
             const subscriptions = (await this.provider.getChildren(tenant))
                 .filter((node) => node.type === ResourceNodeType.Subscription);
 
+            // one failed subscription or group must not kill the whole index build
             await mapLimit(subscriptions, SUBSCRIPTION_CONCURRENCY, async (subscription) => {
-                const groups = (await this.provider.getChildren(subscription))
-                    .filter((node) => node.type === ResourceNodeType.ResourceGroup);
+                let groups: ResourceNode[];
+
+                try {
+                    groups = (await this.provider.getChildren(subscription))
+                        .filter((node) => node.type === ResourceNodeType.ResourceGroup);
+                } catch (error) {
+                    if (isAbortError(error)) {
+                        throw error;
+                    }
+                    console.warn(`[Telescope] skipping subscription "${subscription.label}"`, error);
+                    return;
+                }
 
                 await mapLimit(groups, GROUP_CONCURRENCY, async (group) => {
-                    const apps = (await this.provider.getChildren(group))
-                        .filter((node) => this.isResourceLeaf(node));
+                    try {
+                        const apps = (await this.provider.getChildren(group))
+                            .filter((node) => this.isResourceLeaf(node));
 
-                    if (apps.length > 0) {
-                        leaves.push(...apps);
-                        onBatch?.(apps);
+                        if (apps.length > 0) {
+                            leaves.push(...apps);
+                            onBatch?.(apps);
+                        }
+                    } catch (error) {
+                        if (isAbortError(error)) {
+                            throw error;
+                        }
+                        console.warn(`[Telescope] skipping group "${group.label}"`, error);
                     }
                 });
             });
@@ -319,7 +348,9 @@ export class SearchController {
 
         quickPick.items = items.length > 0
             ? items
-            : [{ label: "No matching resources", alwaysShow: true }];
+            : this.indexPromise
+                ? [{ label: `Still loading the index - ${index.length} resources so far, no matches yet…`, alwaysShow: true }]
+                : [{ label: "No matching resources", alwaysShow: true }];
     }
 
     private toItem(node: ResourceNode): SearchItem {
@@ -381,7 +412,11 @@ export class SearchController {
     }
 
     private async revealAndOpen(node: ResourceNode, filter: NodeFilter | undefined): Promise<void> {
-        await this.provider.ensureAncestorsLoaded(node);
+        try {
+            await this.provider.ensureAncestorsLoaded(node);
+        } catch (error) {
+            console.error("[Telescope] loading the ancestors failed", error);
+        }
 
         try {
             await this.treeView.reveal(node, { select: true, focus: true, expand: true });
@@ -394,6 +429,7 @@ export class SearchController {
             : undefined;
 
         DetailsPanel.open(node, matches, this.extensionUri);
+        console.log(`[Telescope] opened the details of "${node.label}"`);
     }
 }
 
