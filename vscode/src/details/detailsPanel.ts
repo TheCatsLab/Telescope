@@ -197,6 +197,13 @@ export class DetailsPanel {
     </section>
     <script nonce="${nonce}">
         "use strict";
+        // a dead script must never fail silently again: the tabs stay lifeless,
+        // the content stays empty, and the only trace is this banner
+        window.onerror = function (message) {
+            document.body.insertAdjacentHTML("afterbegin",
+                '<div style="background:#5a1d1d;color:#f1a8a8;padding:6px 10px;margin-bottom:8px;font-family:monospace">Telescope details script error: ' + String(message) + "</div>");
+            return false;
+        };
         const vscode = acquireVsCodeApi();
         const DATA = ${data};
 
@@ -391,7 +398,7 @@ export class DetailsPanel {
                         const hiddenHits = collectMatches(text(value), regex).length;
                         if (hiddenHits > 0) {
                             mask.classList.add("hit-mask");
-                            mask.title = hiddenHits + " match(es) - use \"Show values\" to reveal";
+                            mask.title = hiddenHits + ' match(es) - use "Show values" to reveal';
                         }
                     }
                     valueCell.appendChild(mask);
