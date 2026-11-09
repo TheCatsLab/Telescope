@@ -237,6 +237,8 @@ export class SearchController {
                 quickPick.busy = false;
                 updateCount();
                 refilter();
+                // the groups whose matches arrived with the last batches expand as well
+                this.provider.expandFilteredMatches();
             })
             .catch((error) => {
                 quickPick.busy = false;

@@ -17,6 +17,7 @@ export function activate(context: vscode.ExtensionContext): void {
         canSelectMany: true,
         showCollapseAll: true,
     });
+    provider.attachTreeView(treeView);
     const search = new SearchController(service, provider, treeView, context.extensionUri, context.globalState);
 
     // the app-settings cache retention; "do not store" (0, the default) keeps the secrets out of the memory

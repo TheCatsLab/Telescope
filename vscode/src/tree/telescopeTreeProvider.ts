@@ -23,6 +23,14 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
     private activeTreeFilter: NodeFilter | undefined;
     private activeFilterKey: string | undefined;
 
+    // the per-filter verdicts keep the regex from re-running over the big configs on every render
+    private verdictCache = new WeakMap<ResourceNode, boolean>();
+
+    // the containers this filter has already auto-expanded via reveal
+    private expandedByFilter = new WeakSet<ResourceNode>();
+
+    private treeView: vscode.TreeView<ResourceNode> | undefined;
+
     constructor(
         private readonly service: TelescopeService,
         private readonly extensionUri: vscode.Uri,
@@ -145,6 +153,11 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
         this._onDidChangeTreeData.fire(node);
     }
 
+    /** The view is required for the programmatic expansion of the matching groups */
+    public attachTreeView(view: vscode.TreeView<ResourceNode>): void {
+        this.treeView = view;
+    }
+
     /** The filter the search has applied to the tree; the details pane uses it for highlighting */
     public get activeFilter(): NodeFilter | undefined {
         return this.activeTreeFilter;
@@ -166,7 +179,73 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
 
         this.activeTreeFilter = filter;
         this.activeFilterKey = key;
+        this.verdictCache = new WeakMap();
+        this.expandedByFilter = new WeakSet();
+
+        if (this.roots && filter) {
+            // precompute the verdicts and badges of the whole loaded tree upfront,
+            // so the render passes below reuse them instead of re-running the regex
+            this.filterNodes(this.roots);
+        }
+
         this._onDidChangeTreeData.fire(undefined);
+
+        if (filter) {
+            this.expandFilteredMatches();
+        }
+    }
+
+    /**
+     * Expands the groups that contain matches: collapsibleState alone does not
+     * open already-rendered nodes (the tree keeps their state), so the expansion
+     * goes through reveal, which also opens the whole ancestor chain.
+     */
+    public expandFilteredMatches(): void {
+        const view = this.treeView;
+        if (!view || !this.activeTreeFilter || !this.roots) {
+            return;
+        }
+
+        const targets: ResourceNode[] = [];
+
+        const walk = (nodes: ResourceNode[]) => {
+            for (const node of nodes) {
+                if (this.verdictCache.get(node) !== true) {
+                    continue;
+                }
+
+                if (this.isContainerNode(node)) {
+                    if ((node.visibleMatchCount ?? 0) > 0 && !this.expandedByFilter.has(node)) {
+                        targets.push(node);
+                    }
+                    if (node.children) {
+                        walk(node.children);
+                    }
+                } else if (node.children?.some((slot) => (slot.filterMatches?.length ?? 0) > 0)
+                    && !this.expandedByFilter.has(node)) {
+                    // an app whose match lives in a loaded slot expands too
+                    targets.push(node);
+                }
+            }
+        };
+
+        walk(this.filterNodes(this.roots));
+
+        if (targets.length === 0) {
+            return;
+        }
+
+        // reveal in reverse document order, so the view ends up at the topmost match
+        void (async () => {
+            for (const target of [...targets].reverse()) {
+                this.expandedByFilter.add(target);
+                try {
+                    await view.reveal(target, { expand: true, select: false, focus: false });
+                } catch {
+                    // the node vanished under a concurrently changed filter - just skip it
+                }
+            }
+        })();
     }
 
     /** Filters the loaded children by the active tree filter */
@@ -179,6 +258,17 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
     }
 
     private passesTreeFilter(node: ResourceNode): boolean {
+        const cached = this.verdictCache.get(node);
+        if (cached !== undefined) {
+            return cached;
+        }
+
+        const verdict = this.computeTreeFilterVerdict(node);
+        this.verdictCache.set(node, verdict);
+        return verdict;
+    }
+
+    private computeTreeFilterVerdict(node: ResourceNode): boolean {
         // resources and slots match by their own content
         if (this.isResourceLeaf(node)) {
             const own = NodeFilterMatcher.matchesCount(node.id, node.data, node.tags, node.environmentVariables, this.activeTreeFilter!);
