@@ -41,10 +41,30 @@ export const NodeFilterMatcher = {
         const flags = filter.ignoreCase ? "gi" : "g";
         const pattern = filter.effectiveSearchText ?? "";
 
-        const countMatches = (text: string): number => {
-            const matches = text.match(new RegExp(pattern, flags));
-            return matches ? matches.length : 0;
-        };
+        // a literal search counts non-overlapping occurrences of the raw text -
+        // the same result as its escaped pattern would give, but without
+        // running a regex over the big configuration strings on every keystroke
+        const countMatches = filter.isRegex
+            ? (text: string): number => {
+                  const matches = text.match(new RegExp(pattern, flags));
+                  return matches ? matches.length : 0;
+              }
+            : (text: string): number => {
+                  if (!text) {
+                      return 0;
+                  }
+
+                  const needle = filter.ignoreCase ? filter.searchText!.toLowerCase() : filter.searchText!;
+                  const haystack = filter.ignoreCase ? text.toLowerCase() : text;
+
+                  let count = 0;
+                  let position = haystack.indexOf(needle);
+                  while (position !== -1) {
+                      count++;
+                      position = haystack.indexOf(needle, position + needle.length);
+                  }
+                  return count;
+              };
 
         // filter by name
         if (hasFlag(filter.filterByOptions, FilterBy.ResourceName)) {

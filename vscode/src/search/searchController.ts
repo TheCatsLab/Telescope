@@ -85,6 +85,33 @@ export class SearchController {
     /** The last accepted query: reopening the pick prefills it and the tree keeps its filter */
     private lastQuery: string | undefined;
 
+    private treeFilterTimer: ReturnType<typeof setTimeout> | undefined;
+
+    /**
+     * Holds the tree still while the query changes: the full refresh re-evaluates
+     * every loaded node and re-renders the whole view, so it runs once the query
+     * settles (or immediately on accept/hide) instead of on every keystroke
+     */
+    private scheduleTreeFilter(filter: NodeFilter | undefined, immediate = false): void {
+        if (this.treeFilterTimer) {
+            clearTimeout(this.treeFilterTimer);
+            this.treeFilterTimer = undefined;
+        }
+
+        if (!filter || immediate) {
+            this.provider.applyTreeFilter(filter);
+            return;
+        }
+
+        this.treeFilterTimer = setTimeout(() => {
+            this.treeFilterTimer = undefined;
+            // a build in flight keeps mutating the tree; its completion applies the filter
+            if (!this.indexPromise) {
+                this.provider.applyTreeFilter(filter);
+            }
+        }, 400);
+    }
+
     constructor(
         private readonly service: TelescopeService,
         private readonly provider: TelescopeTreeProvider,
@@ -205,12 +232,19 @@ export class SearchController {
             accepted = true;
             this.recordHistory(quickPick.value);
             this.lastQuery = quickPick.value;
+            // the tree keeps the accepted filter without waiting for the debounce
+            this.scheduleTreeFilter(filter, true);
             quickPick.hide();
 
             void this.revealAndOpen(chosen.node, filter);
         });
         quickPick.onDidHide(() => {
             quickPick.dispose();
+
+            if (this.treeFilterTimer) {
+                clearTimeout(this.treeFilterTimer);
+                this.treeFilterTimer = undefined;
+            }
 
             // Esc (no accepted result) clears the query and the tree filter,
             // like Esc in the VS search box; the loading session cancels as well
@@ -237,7 +271,11 @@ export class SearchController {
                 quickPick.busy = false;
                 updateCount();
                 refilter();
-                // the groups whose matches arrived with the last batches expand as well
+                // the tree was not re-filtered during the build; apply the query
+                // once now, then expand the groups whose matches just arrived
+                if (quickPick.value) {
+                    this.scheduleTreeFilter(this.currentFilter(quickPick.value, state), true);
+                }
                 this.provider.expandFilteredMatches();
             })
             .catch((error) => {
@@ -452,15 +490,17 @@ export class SearchController {
                 ? [{ label: `Still loading the index - ${index.length} resources so far, no matches yet…`, alwaysShow: true }]
                 : this.buildWidenSuggestions(state.scopes);
 
-        // the tree mirrors the query: non-matching nodes hide, badges show the match counts
-        this.provider.applyTreeFilter(filter);
-
+        // the live status is cheap, but the tree refresh is not: it re-evaluates
+        // every loaded node and re-renders the whole view - so the header counter
+        // updates now, and the tree itself is held still until the query settles
         if (filter && this.indexLoaded) {
             const matchCount = items.reduce((total, item) => total + (item.node ? 1 : 0), 0);
             this.treeView.message = `${matchCount} of ${index.length} resources match "${quickPick.value}"`;
-        } else if (!filter && !this.indexPromise) {
+        } else if (!filter) {
             this.treeView.message = undefined;
         }
+
+        this.scheduleTreeFilter(filter);
     }
 
     private toItem(node: ResourceNode): SearchItem {

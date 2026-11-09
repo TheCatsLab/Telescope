@@ -223,7 +223,11 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
                 }
 
                 if (this.isContainerNode(node)) {
-                    if ((node.visibleMatchCount ?? 0) > 0 && !this.expandedByFilter.has(node)) {
+                    // only the deepest containers are revealed - reveal expands the
+                    // whole ancestor chain, so tenant/subscription rows are redundant
+                    if (node.type === ResourceNodeType.ResourceGroup
+                        && (node.visibleMatchCount ?? 0) > 0
+                        && !this.expandedByFilter.has(node)) {
                         targets.push(node);
                     }
                     if (node.children) {
