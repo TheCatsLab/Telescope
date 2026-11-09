@@ -1,8 +1,6 @@
 import * as vscode from "vscode";
 
-import { filterByLabels } from "../filtering/filterBy";
 import type { NodeFilter } from "../filtering/nodeFilter";
-import { NodeFilterMatcher } from "../filtering/nodeFilterMatcher";
 import { ResourceNode, ResourceNodeType } from "../models/resourceNode";
 
 /**
@@ -11,7 +9,9 @@ import { ResourceNode, ResourceNodeType } from "../models/resourceNode";
  * variables (app settings). The matches of the active search filter are
  * highlighted inside the tab contents, and the Configuration JSON gets
  * clickable hit marks next to the scrollbar, like the AvalonEdit marks
- * of the Visual Studio extension.
+ * of the Visual Studio extension. The tab badges are computed by the same
+ * webview regex that highlights the text, so a badge always means
+ * "this tab has visible matches".
  */
 interface DetailsPayload {
     name: string;
@@ -22,7 +22,6 @@ interface DetailsPayload {
     configJson: string | null;
     tags: Record<string, string> | null;
     envVars: Record<string, string> | null;
-    matchCounts: Record<string, number>;
     /** The active search filter (an already-escaped regex pattern + case mode), or null */
     filter: { pattern: string; ignoreCase: boolean } | null;
 }
@@ -76,15 +75,6 @@ export class DetailsPanel {
         const armId = node.armId ?? node.id;
         const existing = DetailsPanel.openPanels.get(armId);
 
-        const matchCounts: Record<string, number> = {};
-        if (filter) {
-            const result = NodeFilterMatcher.matchesCount(node.id, node.data, node.tags, node.environmentVariables, filter);
-            for (const match of result.matches) {
-                const label = filterByLabels[match.by];
-                matchCounts[label] = (matchCounts[label] ?? 0) + match.count;
-            }
-        }
-
         const subscription = node.parent?.parent;
         const resourceGroup = node.parent;
         const payload: DetailsPayload = {
@@ -96,7 +86,6 @@ export class DetailsPanel {
             configJson: node.data ?? null,
             tags: node.tags ?? null,
             envVars: node.environmentVariables ?? null,
-            matchCounts,
             filter: filter
                 ? { pattern: filter.effectiveSearchText ?? "", ignoreCase: filter.ignoreCase }
                 : null,
@@ -164,6 +153,12 @@ export class DetailsPanel {
             background-color: var(--vscode-editor-findMatchHighlightBackground, rgba(234, 92, 0, 0.33));
             color: inherit; border-radius: 2px;
         }
+        /* a masked value that contains matches is highlighted itself - it shows
+           WHERE the matches are without leaking the secret's content or length */
+        .hit-mask {
+            background-color: var(--vscode-editor-findMatchHighlightBackground, rgba(234, 92, 0, 0.33));
+            border-radius: 2px; cursor: help;
+        }
         table { border-collapse: collapse; width: 100%; margin-top: 6px; }
         td, th { text-align: left; padding: 4px 10px 4px 0; border-bottom: 1px solid var(--vscode-panel-border); vertical-align: top; }
         th { color: var(--vscode-descriptionForeground); font-weight: 600; }
@@ -183,9 +178,9 @@ export class DetailsPanel {
         ${payload.portalUrl ? `<button data-message="open" data-text="${escapeAttribute(payload.portalUrl)}">Open in Azure Portal</button>` : ""}
     </div>
     <nav class="tabs">
-        <button data-tab="config" class="active">Configuration JSON${badge(payload.matchCounts["config"])}</button>
-        <button data-tab="tags">Tags${badge((payload.matchCounts["tag keys"] ?? 0) + (payload.matchCounts["tag values"] ?? 0))}</button>
-        <button data-tab="env">Environment variables${badge((payload.matchCounts["env keys"] ?? 0) + (payload.matchCounts["env values"] ?? 0))}</button>
+        <button data-tab="config" class="active">Configuration JSON<span class="badge" id="badge-config" hidden></span></button>
+        <button data-tab="tags">Tags<span class="badge" id="badge-tags" hidden></span></button>
+        <button data-tab="env">Environment variables<span class="badge" id="badge-env" hidden></span></button>
     </nav>
     <section id="tab-config" class="active">
         <div id="config-content"></div>
@@ -231,6 +226,24 @@ export class DetailsPanel {
         }
 
         const regex = makeFilter(DATA.filter);
+
+        // the tab badges are computed by the same regex that highlights the text,
+        // so a badge always means "this tab has matches"
+        function setBadge(id, count) {
+            const badge = el(id);
+            badge.hidden = !(count > 0);
+            badge.textContent = count > 0 ? String(count) : "";
+        }
+
+        function countInObject(source, pattern) {
+            if (!source || !pattern) { return 0; }
+            let total = 0;
+            for (const [key, value] of Object.entries(source)) {
+                total += collectMatches(text(key), pattern).length;
+                total += collectMatches(text(value), pattern).length;
+            }
+            return total;
+        }
 
         function collectMatches(source, pattern) {
             const found = [];
@@ -287,12 +300,16 @@ export class DetailsPanel {
                 });
                 hitsBox.appendChild(hit);
             }
+
+            setBadge("badge-config", found.length);
         } else {
             el("config-content").innerHTML = empty("No configuration JSON available for this resource");
+            setBadge("badge-config", 0);
         }
 
         // Tags tab
         const tagsEntries = DATA.tags ? Object.entries(DATA.tags) : [];
+        setBadge("badge-tags", tagsEntries.length > 0 ? countInObject(DATA.tags, regex) : 0);
         if (tagsEntries.length > 0) {
             const wrap = document.createElement("div");
             const toolbar = document.createElement("div");
@@ -312,10 +329,13 @@ export class DetailsPanel {
         }
 
         // Environment variables tab - masked by default, like the VS extension;
-        // masked values are NOT highlighted, so the marks cannot leak secret positions
+        // masked values are NOT highlighted, so the marks cannot leak secret
+        // positions - a masked value that contains matches gets its mask
+        // highlighted instead, and the tab badge counts those matches
         let revealed = false;
         function renderEnv() { renderTable(el("env-content"), DATA.envVars, !revealed); }
         renderEnv();
+        setBadge("badge-env", DATA.envVars && Object.keys(DATA.envVars).length > 0 ? countInObject(DATA.envVars, regex) : 0);
         if (DATA.envVars && Object.keys(DATA.envVars).length > 0) {
             el("reveal-values").addEventListener("click", () => {
                 revealed = !revealed;
@@ -364,6 +384,16 @@ export class DetailsPanel {
                     const mask = document.createElement("span");
                     mask.className = "masked";
                     mask.textContent = "\\u2022\\u2022\\u2022\\u2022\\u2022\\u2022";
+
+                    // the mask itself is highlighted when the hidden value contains matches,
+                    // so the user sees where to look without the secret being revealed
+                    if (regex) {
+                        const hiddenHits = collectMatches(text(value), regex).length;
+                        if (hiddenHits > 0) {
+                            mask.classList.add("hit-mask");
+                            mask.title = hiddenHits + " match(es) - use \"Show values\" to reveal";
+                        }
+                    }
                     valueCell.appendChild(mask);
                 } else if (text(value) === "") {
                     const hint = document.createElement("span");
@@ -392,10 +422,6 @@ export class DetailsPanel {
         }
         return nonce;
     }
-}
-
-function badge(count: number | undefined): string {
-    return count && count > 0 ? `<span class="badge">${count}</span>` : "";
 }
 
 function escapeHtml(value: string): string {
