@@ -36,6 +36,14 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
         private readonly extensionUri: vscode.Uri,
     ) {}
 
+    /**
+     * Required by treeView.reveal (it walks the ancestor chain to expand it);
+     * the search auto-expansion of the matching groups depends on it
+     */
+    public getParent(element: ResourceNode): vscode.ProviderResult<ResourceNode> {
+        return element.parent;
+    }
+
     public getTreeItem(element: ResourceNode): vscode.TreeItem {
         const item = new vscode.TreeItem(element.label, this.collapsibleStateOf(element));
 
@@ -236,13 +244,15 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
         }
 
         // reveal in reverse document order, so the view ends up at the topmost match
+        console.log(`[Telescope] expanding ${targets.length} matching group(s)`);
         void (async () => {
             for (const target of [...targets].reverse()) {
                 this.expandedByFilter.add(target);
                 try {
                     await view.reveal(target, { expand: true, select: false, focus: false });
-                } catch {
+                } catch (error) {
                     // the node vanished under a concurrently changed filter - just skip it
+                    console.warn(`[Telescope] reveal of "${target.label}" failed`, error);
                 }
             }
         })();
