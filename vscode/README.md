@@ -22,8 +22,9 @@ If you have a lot of Azure resources, Telescope makes it easier to find the one 
 - App settings are shown **masked by default** — reveal them with *Show values*
 
 ### Details pane
-- **Configuration JSON**, **Tags** and **Environment variables** tabs with match-count badges
-- **Found values are highlighted** in every tab, with the colors of the VS Code find-widget; the Configuration JSON also shows **clickable hit marks next to the scrollbar** (each mark jumps to its line), like the AvalonEdit marks of the Visual Studio extension
+- **Configuration JSON** as a **collapsible tree colored by type** (keys, strings, numbers, booleans/null in the VS Code theme colors) — click a caret to fold a group; a collapsed group shows its size and a match count, and its caret lights up when matches hide inside
+- **Tags** and **Environment variables** tabs, all with match-count badges
+- **Found values are highlighted** in every tab, with the colors of the VS Code find-widget; the plain-text fallback (for very large JSON) also shows clickable hit marks next to the scrollbar
 - Masked environment values stay unhighlighted until revealed — the marks cannot leak secret positions
 - Copy the resource name, the full **ARM ID** or the configuration; multi-select tree nodes and copy the whole list
 - Open the resource in the Azure portal

@@ -144,6 +144,28 @@ export class DetailsPanel {
             background-color: var(--vscode-textCodeBlock-background); padding: 10px; border-radius: 4px;
             margin: 0; white-space: pre; padding-right: 18px;
         }
+        /* the collapsible JSON tree */
+        .j-tree {
+            font-family: var(--vscode-editor-font-family); font-size: var(--vscode-editor-font-size);
+            background-color: var(--vscode-textCodeBlock-background); padding: 10px; border-radius: 4px;
+            overflow: auto; max-height: 70vh;
+        }
+        .j-row { line-height: 1.45; }
+        .j-children { margin-left: 6px; padding-left: 12px; border-left: 1px dotted var(--vscode-panel-border); }
+        .j-collapsed > .j-children { display: none; }
+        .j-caret, .j-summary {
+            cursor: pointer; user-select: none;
+            color: var(--vscode-descriptionForeground);
+        }
+        .j-caret { display: inline-block; width: 1.1em; }
+        .j-caret:hover, .j-summary:hover { color: var(--vscode-foreground); }
+        .j-caret-hits { color: var(--vscode-editorOverviewRuler-findMatchForeground, #d18616); font-weight: 700; }
+        .j-hits { color: var(--vscode-editorOverviewRuler-findMatchForeground, #d18616); }
+        .j-key { color: var(--vscode-charts-blue, #9cdcfe); }
+        .j-str { color: var(--vscode-charts-orange, #ce9178); word-break: break-all; }
+        .j-num { color: var(--vscode-charts-green, #b5cea8); }
+        .j-bool { color: var(--vscode-charts-purple, #c586c0); }
+        .j-punct { color: var(--vscode-descriptionForeground); }
         .hits { position: absolute; top: 0; right: 0; bottom: 0; width: 12px; }
         .hit {
             position: absolute; right: 3px; width: 6px; min-height: 3px; border-radius: 1px; cursor: pointer;
@@ -279,8 +301,133 @@ export class DetailsPanel {
             return positions;
         }
 
-        // Configuration JSON tab: highlighted matches + clickable hit marks next to the scrollbar
-        if (DATA.configJson) {
+        // ==== the collapsible JSON tree ====
+
+        function countJsonNodes(value) {
+            if (!value || typeof value !== "object") { return 1; }
+            let count = 1;
+            for (const key in value) {
+                count += countJsonNodes(value[key]);
+                if (count > 15000) { break; }
+            }
+            return count;
+        }
+
+        function jPunct(content) {
+            const span = document.createElement("span");
+            span.className = "j-punct";
+            span.textContent = content;
+            return span;
+        }
+
+        function jText(className, content, highlight) {
+            const span = document.createElement("span");
+            span.className = className;
+            if (highlight) { appendHighlighted(span, content, regex); }
+            else { span.textContent = content; }
+            return span;
+        }
+
+        /**
+         * Builds one row of the collapsible tree; returns the row and the number
+         * of search matches its whole subtree contains. A collapsed group shows
+         * a summary with that count, and its caret lights up when matches hide inside.
+         */
+        function buildJsonNode(key, value, comma, hideKey) {
+            const row = document.createElement("div");
+            row.className = "j-row";
+            let matches = 0;
+
+            if (value !== null && typeof value === "object") {
+                const isArray = Array.isArray(value);
+                const entries = isArray ? value.map((item, index) => [index, item]) : Object.entries(value);
+                const open = isArray ? "[" : "{";
+                const close = isArray ? "]" : "}";
+
+                if (key !== null && !hideKey) {
+                    row.appendChild(jText("j-key", JSON.stringify(key), true));
+                    row.appendChild(jPunct(": "));
+                }
+
+                const caret = document.createElement("span");
+                caret.className = "j-caret";
+                caret.textContent = "▾";
+                row.appendChild(caret);
+                row.appendChild(jPunct(open));
+
+                const summary = document.createElement("span");
+                summary.className = "j-summary";
+                summary.hidden = true;
+                summary.appendChild(jPunct("… " + entries.length + (isArray ? " items " : " keys ")));
+                row.appendChild(summary);
+
+                const children = document.createElement("div");
+                children.className = "j-children";
+
+                entries.forEach(([childKey, childValue], index) => {
+                    const child = buildJsonNode(childKey, childValue, index < entries.length - 1, isArray);
+                    children.appendChild(child.row);
+                    matches += child.matches;
+                });
+
+                const closeRow = document.createElement("div");
+                closeRow.className = "j-row";
+                closeRow.appendChild(jPunct(close + (comma ? "," : "")));
+                children.appendChild(closeRow);
+                row.appendChild(children);
+
+                if (matches > 0) {
+                    const hits = document.createElement("span");
+                    hits.className = "j-hits";
+                    hits.textContent = "· " + matches + " matches ";
+                    summary.appendChild(hits);
+                }
+                summary.appendChild(jPunct(close + (comma ? "," : "")));
+
+                const sync = () => {
+                    const collapsed = row.classList.contains("j-collapsed");
+                    caret.textContent = collapsed ? "▸" : "▾";
+                    summary.hidden = !collapsed;
+                    caret.classList.toggle("j-caret-hits", collapsed && matches > 0);
+                };
+                const toggle = () => {
+                    row.classList.toggle("j-collapsed");
+                    sync();
+                };
+                caret.addEventListener("click", toggle);
+                summary.addEventListener("click", toggle);
+                sync();
+
+                return { row, matches };
+            }
+
+            // a primitive leaf
+            if (key !== null && !hideKey) {
+                row.appendChild(jText("j-key", JSON.stringify(key), true));
+                matches += collectMatches(JSON.stringify(key), regex).length;
+                row.appendChild(jPunct(": "));
+            }
+
+            let valueSpan;
+            if (typeof value === "string") {
+                const text = JSON.stringify(value);
+                valueSpan = jText("j-str", text, true);
+                matches += collectMatches(text, regex).length;
+            } else if (typeof value === "number") {
+                valueSpan = jText("j-num", String(value), false);
+            } else if (typeof value === "boolean") {
+                valueSpan = jText("j-bool", String(value), false);
+            } else {
+                valueSpan = jText("j-bool", "null", false);
+            }
+            row.appendChild(valueSpan);
+            if (comma) { row.appendChild(jPunct(",")); }
+
+            return { row, matches };
+        }
+
+        // the previous plain-text rendering with the scrollbar hit marks
+        function renderPlainTextConfig() {
             const area = el("config-content");
             area.innerHTML = '<div class="config-area"><div class="scroll-container" id="config-scroll"></div><div class="hits" id="config-hits"></div></div>';
 
@@ -307,8 +454,25 @@ export class DetailsPanel {
                 });
                 hitsBox.appendChild(hit);
             }
+        }
 
-            setBadge("badge-config", found.length);
+        // Configuration JSON tab: a collapsible JSON tree colored by type. The plain
+        // highlighted text (with the scrollbar hit marks) remains as the fallback
+        // for JSON that cannot be parsed or is too big to build a tree for
+        if (DATA.configJson) {
+            const totalMatches = regex ? collectMatches(DATA.configJson, regex).length : 0;
+            let parsed = null;
+            try { parsed = JSON.parse(DATA.configJson); } catch (error) { parsed = null; }
+
+            if (parsed !== null && countJsonNodes(parsed) <= 15000) {
+                const tree = document.createElement("div");
+                tree.className = "j-tree";
+                tree.appendChild(buildJsonNode(null, parsed, false, false).row);
+                el("config-content").replaceChildren(tree);
+            } else {
+                renderPlainTextConfig();
+            }
+            setBadge("badge-config", totalMatches);
         } else {
             el("config-content").innerHTML = empty("No configuration JSON available for this resource");
             setBadge("badge-config", 0);
