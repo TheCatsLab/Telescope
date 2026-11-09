@@ -465,10 +465,53 @@ export class DetailsPanel {
             try { parsed = JSON.parse(DATA.configJson); } catch (error) { parsed = null; }
 
             if (parsed !== null && countJsonNodes(parsed) <= 15000) {
+                const area = el("config-content");
+                const wrap = document.createElement("div");
+                wrap.className = "config-area";
+
                 const tree = document.createElement("div");
                 tree.className = "j-tree";
+
+                const hitsBox = document.createElement("div");
+                hitsBox.className = "hits";
+
+                wrap.append(tree, hitsBox);
+                area.replaceChildren(wrap);
                 tree.appendChild(buildJsonNode(null, parsed, false, false).row);
-                el("config-content").replaceChildren(tree);
+
+                // the scrollbar marks follow the folded state: every visible <mark>
+                // gets a mark by its live position, a collapsed group hides its marks
+                // (the lit caret and the summary count stand in for them)
+                const syncHitMarks = () => {
+                    hitsBox.replaceChildren();
+                    if (!regex) { return; }
+
+                    const total = tree.scrollHeight;
+                    if (total <= 0) { return; }
+
+                    const treeTop = tree.getBoundingClientRect().top;
+                    const seenBuckets = [];
+                    for (const mark of tree.querySelectorAll("mark")) {
+                        const rect = mark.getBoundingClientRect();
+                        if (rect.width === 0 && rect.height === 0) { continue; } // inside a collapsed group
+
+                        const ratio = (rect.top - treeTop + tree.scrollTop) / total;
+                        const bucket = Math.round(ratio * 500);
+                        if (seenBuckets.indexOf(bucket) !== -1) { continue; }
+                        seenBuckets.push(bucket);
+
+                        const hit = document.createElement("div");
+                        hit.className = "hit";
+                        hit.style.top = (ratio * 100) + "%";
+                        hit.title = "Found match";
+                        hit.addEventListener("click", () => {
+                            tree.scrollTop = ratio * total - tree.clientHeight / 2;
+                        });
+                        hitsBox.appendChild(hit);
+                    }
+                };
+                syncHitMarks();
+                new MutationObserver(syncHitMarks).observe(tree, { attributes: true, attributeFilter: ["class"], subtree: true });
             } else {
                 renderPlainTextConfig();
             }

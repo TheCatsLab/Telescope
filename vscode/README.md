@@ -22,7 +22,7 @@ If you have a lot of Azure resources, Telescope makes it easier to find the one 
 - App settings are shown **masked by default** — reveal them with *Show values*
 
 ### Details pane
-- **Configuration JSON** as a **collapsible tree colored by type** (keys, strings, numbers, booleans/null in the VS Code theme colors) — click a caret to fold a group; a collapsed group shows its size and a match count, and its caret lights up when matches hide inside
+- **Configuration JSON** as a **collapsible tree colored by type** (keys, strings, numbers, booleans/null in the VS Code theme colors) — click a caret to fold a group; a collapsed group shows its size and a match count, and its caret lights up when matches hide inside; the **scrollbar hit marks** follow the folded state — clicking one scrolls to the match
 - **Tags** and **Environment variables** tabs, all with match-count badges
 - **Found values are highlighted** in every tab, with the colors of the VS Code find-widget; the plain-text fallback (for very large JSON) also shows clickable hit marks next to the scrollbar
 - Masked environment values stay unhighlighted until revealed — the marks cannot leak secret positions
