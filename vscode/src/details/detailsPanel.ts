@@ -1,6 +1,7 @@
 import { randomBytes } from "crypto";
 import * as vscode from "vscode";
 
+import { describeLoadFailure } from "../azure/loadFailure";
 import type { EnvVarRow } from "./envProjection";
 import { projectEnvironmentVariables } from "./envProjection";
 import type { NodeFilter } from "../filtering/nodeFilter";
@@ -24,7 +25,11 @@ interface DetailsPayload {
     armId: string;
     portalUrl: string | null;
     configJson: string | null;
+    /** Set when the configuration request failed. The JSON may still hold a slot fallback. */
+    configError: string | null;
     tags: Record<string, string> | null;
+    /** Set when app settings failed to load. Distinct from an app that has no settings. */
+    envError: string | null;
     /** Keys and hidden-value match counts. The values themselves are not part of the page. */
     envVars: EnvVarRow[] | null;
     /** The active search filter (an already-escaped regex pattern + case mode), or null */
@@ -41,17 +46,32 @@ const kindLabels: Readonly<Partial<Record<ResourceNodeType, string>>> = {
 export class DetailsPanel {
     private static readonly openPanels = new Map<string, DetailsPanel>();
 
+    /** Reloads configuration and app settings for the details Retry button. */
+    private static reloader: ((node: ResourceNode) => Promise<void>) | undefined;
+
+    public static setReloader(reloader: (node: ResourceNode) => Promise<void>): void {
+        DetailsPanel.reloader = reloader;
+    }
+
     private readonly panel: vscode.WebviewPanel;
 
     /** App-setting values. Sent to the page only after Show values, never in the initial HTML. */
     private envValues: string[] | null;
 
+    private node: ResourceNode;
+
+    private filter: NodeFilter | undefined;
+
     private constructor(
         armId: string,
+        node: ResourceNode,
+        filter: NodeFilter | undefined,
         private payload: DetailsPayload,
         envValues: string[] | null,
         private readonly extensionUri: vscode.Uri,
     ) {
+        this.node = node;
+        this.filter = filter;
         this.envValues = envValues;
         this.panel = vscode.window.createWebviewPanel(
             "telescope.details",
@@ -76,6 +96,8 @@ export class DetailsPanel {
                 }
             } else if (message.type === "reveal-env") {
                 void this.panel.webview.postMessage({ type: "env-values", values: this.envValues ?? [] });
+            } else if (message.type === "retry-details") {
+                void this.retryDetails();
             }
         });
 
@@ -100,7 +122,9 @@ export class DetailsPanel {
             armId,
             portalUrl: node.linkToResource ?? null,
             configJson: node.data ?? null,
+            configError: node.configurationError ?? null,
             tags: node.tags ?? null,
+            envError: node.environmentVariablesError ?? null,
             envVars: projected.rows,
             filter: filter
                 ? { pattern: filter.effectiveSearchText ?? "", ignoreCase: filter.ignoreCase }
@@ -110,6 +134,8 @@ export class DetailsPanel {
         if (existing) {
             // re-render for the new filter, like the VS pane re-highlights as the query changes.
             // values stay off the page until Show values is clicked again
+            existing.node = node;
+            existing.filter = filter;
             existing.envValues = projected.values;
             existing.payload = payload;
             existing.panel.title = `${node.label} — Telescope`;
@@ -118,7 +144,23 @@ export class DetailsPanel {
             return;
         }
 
-        DetailsPanel.openPanels.set(armId, new DetailsPanel(armId, payload, projected.values, extensionUri));
+        DetailsPanel.openPanels.set(armId, new DetailsPanel(armId, node, filter, payload, projected.values, extensionUri));
+    }
+
+    /** Asks the extension to reload this resource, then re-renders from the updated node. */
+    private async retryDetails(): Promise<void> {
+        const reloader = DetailsPanel.reloader;
+        if (!reloader) {
+            return;
+        }
+
+        try {
+            await reloader(this.node);
+        } catch (error) {
+            this.node.configurationError = describeLoadFailure(error);
+        }
+
+        DetailsPanel.open(this.node, this.filter, this.extensionUri);
     }
 
     private renderHtml(payload: DetailsPayload): string {
@@ -250,6 +292,18 @@ export class DetailsPanel {
         function el(id) { return document.getElementById(id); }
         function text(value) { return value === null || value === undefined || value === "" ? "" : String(value); }
         function empty(message) { return '<p class="empty">' + message + "</p>"; }
+
+        function loadProblem(message) {
+            const box = document.createElement("div");
+            const paragraph = document.createElement("p");
+            paragraph.className = "empty";
+            paragraph.textContent = message;
+            const retry = document.createElement("button");
+            retry.textContent = "Retry";
+            retry.addEventListener("click", () => vscode.postMessage({ type: "retry-details" }));
+            box.append(paragraph, retry);
+            return box;
+        }
 
         // the copy buttons carry their payload in data-text
         for (const button of document.querySelectorAll("button[data-message]")) {
@@ -534,6 +588,14 @@ export class DetailsPanel {
                 renderPlainTextConfig();
             }
             setBadge("badge-config", totalMatches);
+            if (DATA.configError) {
+                el("config-content").insertBefore(
+                    loadProblem("Configuration could not be loaded: " + DATA.configError + ". Showing a fallback."),
+                    el("config-content").firstChild);
+            }
+        } else if (DATA.configError) {
+            el("config-content").replaceChildren(loadProblem("Configuration could not be loaded: " + DATA.configError));
+            setBadge("badge-config", 0);
         } else {
             el("config-content").innerHTML = empty("No configuration JSON available for this resource");
             setBadge("badge-config", 0);
@@ -581,7 +643,11 @@ export class DetailsPanel {
         function renderEnv() {
             const rows = DATA.envVars || [];
             if (rows.length === 0) {
-                el("env-content").innerHTML = empty("No environment variables (app settings) available");
+                if (DATA.envError) {
+                    el("env-content").replaceChildren(loadProblem("Environment variables could not be loaded: " + DATA.envError));
+                } else {
+                    el("env-content").innerHTML = empty("No environment variables (app settings) available");
+                }
                 return;
             }
 

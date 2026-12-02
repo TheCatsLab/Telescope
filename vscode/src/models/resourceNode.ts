@@ -46,6 +46,12 @@ export class ResourceNode {
     /** Resource environment variables (app settings) */
     public environmentVariables?: Record<string, string> | null;
 
+    /** Set when configuration JSON failed to load, so an empty tab is not mistaken for no configuration */
+    public configurationError?: string;
+
+    /** Set when app settings failed to load, so an empty tab is not mistaken for no settings */
+    public environmentVariablesError?: string;
+
     /** The tenant of the subscription the resource belongs to (portal links) */
     public tenantId?: string;
 

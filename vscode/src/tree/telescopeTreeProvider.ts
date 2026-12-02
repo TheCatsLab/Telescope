@@ -495,8 +495,10 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
             const node = new ResourceNode(slot.name, ResourceNodeType.DeploymentSlot);
             node.armId = slot.armId;
             node.data = slot.data;
+            node.configurationError = slot.configurationError;
             node.tags = slot.tags;
             node.environmentVariables = slot.environmentVariables;
+            node.environmentVariablesError = slot.environmentVariablesError;
             node.tenantId = app.tenantId;
             node.parent = app;
             return node;
@@ -507,8 +509,10 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
         const node = new ResourceNode(app.name, type);
         node.armId = app.armId;
         node.data = app.data;
+        node.configurationError = app.configurationError;
         node.tags = app.tags;
         node.environmentVariables = app.environmentVariables;
+        node.environmentVariablesError = app.environmentVariablesError;
         node.tenantId = group.tenantId;
         node.parent = group;
         return node;
@@ -581,11 +585,15 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
     }
 
     private tooltipOf(element: ResourceNode): vscode.MarkdownString | string {
-        if (element.armId) {
-            return element.armId;
+        const lines = [element.armId ?? element.label];
+        if (element.configurationError) {
+            lines.push(`Configuration: ${element.configurationError}`);
+        }
+        if (element.environmentVariablesError) {
+            lines.push(`App settings: ${element.environmentVariablesError}`);
         }
 
-        return element.label;
+        return lines.join("\n");
     }
 
     private contextValueOf(element: ResourceNode): string | undefined {

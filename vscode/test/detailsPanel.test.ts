@@ -101,4 +101,46 @@ describe("details webview secrets and open", () => {
         vscodeState.messageHandler?.({ type: "open", text: portal });
         expect(vscodeState.openExternal).toHaveBeenCalledTimes(1);
     });
+
+    it("shows a settings failure instead of an empty tab, and retry can load the keys", async () => {
+        const node = resource("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Web/sites/app-3");
+        node.environmentVariables = null;
+        node.environmentVariablesError = "Access denied (403)";
+        node.data = null;
+        node.configurationError = "Access denied (403)";
+
+        DetailsPanel.open(node, undefined, {} as never);
+
+        expect(vscodeState.html).toContain('"envError":"Access denied (403)"');
+        expect(vscodeState.html).toContain('"configError":"Access denied (403)"');
+        expect(vscodeState.html).toContain('"envVars":null');
+        expect(vscodeState.html).not.toContain(secret);
+
+        let retried = 0;
+        DetailsPanel.setReloader(async (target) => {
+            retried++;
+            target.environmentVariablesError = undefined;
+            target.configurationError = undefined;
+            target.environmentVariables = { API_TOKEN: secret };
+            target.data = "{}";
+        });
+
+        vscodeState.messageHandler?.({ type: "retry-details" });
+        await vi.waitFor(() => expect(retried).toBe(1));
+
+        expect(vscodeState.html).toContain("API_TOKEN");
+        expect(vscodeState.html).toContain('"envError":null');
+        expect(vscodeState.html).not.toContain(secret);
+    });
+
+    it("keeps a genuinely empty settings bag distinct from a failure", () => {
+        const node = resource("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Web/sites/app-4");
+        node.environmentVariables = null;
+        node.environmentVariablesError = undefined;
+
+        DetailsPanel.open(node, undefined, {} as never);
+
+        expect(vscodeState.html).toContain('"envVars":null');
+        expect(vscodeState.html).toContain('"envError":null');
+    });
 });

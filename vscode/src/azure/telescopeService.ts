@@ -3,6 +3,7 @@ import { SubscriptionClient } from "@azure/arm-resources-subscriptions";
 import { WebSiteManagementClient } from "@azure/arm-appservice";
 import { LogicManagementClient } from "@azure/arm-logic";
 import { getCredential } from "./auth";
+import { describeLoadFailure, type Loaded } from "./loadFailure";
 
 /**
  * Port of src/Core/Services/TelescopeService.cs.
@@ -38,8 +39,12 @@ export interface AppResourceInfo {
     /** Resource configuration (properties) serialized as an indented JSON, or null */
     data: string | null;
     tags: Record<string, string> | null;
-    /** App settings, or null when they cannot be retrieved */
+    /** App settings, or null when they cannot be retrieved or the bag is empty */
     environmentVariables: Record<string, string> | null;
+    /** Set when the configuration request failed. Absent when there is no configuration. */
+    configurationError?: string;
+    /** Set when app settings failed to load. Absent when the app has no settings. */
+    environmentVariablesError?: string;
 }
 
 export type WebAppKind = "function" | "web";
@@ -316,18 +321,14 @@ export class TelescopeService {
                     const kind: WebAppKind = (resource.kind ?? "app").includes("functionapp") ? "function" : "web";
 
                     tasks.push(async () => {
-                        const [data, environmentVariables] = await Promise.all([
-                            this.getConfigurationJsonAsync(subscription, resourceGroupName, name, abortSignal),
-                            this.getEnvironmentVariablesAsync(subscription, resourceGroupName, name, abortSignal, `${subscription.subscriptionId}/${resourceGroupName}/${name}`),
-                        ]);
+                        const details = await this.loadWebAppDetails(subscription, resourceGroupName, name, abortSignal);
 
                         return {
                             kind,
                             name,
                             armId: resource.id ?? "",
-                            data,
                             tags: resource.tags ? { ...resource.tags } : null,
-                            environmentVariables,
+                            ...details,
                         } satisfies AppResourceInfo & { kind: WebAppKind };
                     });
                 }
@@ -346,8 +347,8 @@ export class TelescopeService {
         name: string,
         abortSignal: AbortSignal,
     ): Promise<AppResourceInfo> {
-        // the configuration is not critical for the app representation; the JSON tab just stays empty
-        const data = await this.safely(async () => {
+        // a failure stays visible on the node; only a missing workflow is an empty tab
+        const configuration = await this.capture(async () => {
             const workflow = await this.logicClient(subscription).workflows.get(resourceGroupName, name, { abortSignal });
             return JSON.stringify(stripEnvelope(workflow), null, 4);
         });
@@ -355,23 +356,83 @@ export class TelescopeService {
         return {
             name,
             armId: resource.id ?? "",
-            data,
+            data: configuration.value,
+            configurationError: configuration.error,
             tags: resource.tags ? { ...resource.tags } : null,
             environmentVariables: null, // consumption Logic Apps have no app settings, like in the C# original
         };
     }
 
-    /** Returns the site (properties) JSON, or null if it cannot be retrieved */
+    /** Returns the site (properties) JSON, or an error when the request failed */
     private async getConfigurationJsonAsync(
         subscription: SubscriptionInfo,
         resourceGroupName: string,
         appName: string,
         abortSignal: AbortSignal,
-    ): Promise<string | null> {
-        return this.safely(async () => {
+    ): Promise<Loaded<string>> {
+        return this.capture(async () => {
             const site = await this.websiteClient(subscription).webApps.get(resourceGroupName, appName, { abortSignal });
             return JSON.stringify(stripEnvelope(site), null, 4);
         });
+    }
+
+    /**
+     * Reloads configuration and app settings for a web/function app or one slot.
+     * A previous failure is not cached, so this is the details-pane Retry.
+     */
+    public async reloadWebAppDetails(
+        subscription: SubscriptionInfo,
+        resourceGroupName: string,
+        appName: string,
+        slotName?: string,
+    ): Promise<Pick<AppResourceInfo, "data" | "configurationError" | "environmentVariables" | "environmentVariablesError">> {
+        const { signal: abortSignal, dispose } = this.combined();
+        try {
+            return await this.trackLoad(() => slotName
+                ? this.loadSlotDetails(subscription, resourceGroupName, appName, slotName, abortSignal)
+                : this.loadWebAppDetails(subscription, resourceGroupName, appName, abortSignal));
+        } finally {
+            dispose();
+        }
+    }
+
+    /** Reloads a Logic App workflow document. */
+    public async reloadLogicAppConfiguration(
+        subscription: SubscriptionInfo,
+        resourceGroupName: string,
+        appName: string,
+    ): Promise<Pick<AppResourceInfo, "data" | "configurationError">> {
+        const { signal: abortSignal, dispose } = this.combined();
+        try {
+            return await this.trackLoad(async () => {
+                const configuration = await this.capture(async () => {
+                    const workflow = await this.logicClient(subscription).workflows.get(resourceGroupName, appName, { abortSignal });
+                    return JSON.stringify(stripEnvelope(workflow), null, 4);
+                });
+                return { data: configuration.value, configurationError: configuration.error };
+            });
+        } finally {
+            dispose();
+        }
+    }
+
+    private async loadWebAppDetails(
+        subscription: SubscriptionInfo,
+        resourceGroupName: string,
+        appName: string,
+        abortSignal: AbortSignal,
+    ): Promise<Pick<AppResourceInfo, "data" | "configurationError" | "environmentVariables" | "environmentVariablesError">> {
+        const [configuration, settings] = await Promise.all([
+            this.getConfigurationJsonAsync(subscription, resourceGroupName, appName, abortSignal),
+            this.getEnvironmentVariablesAsync(subscription, resourceGroupName, appName, abortSignal, `${subscription.subscriptionId}/${resourceGroupName}/${appName}`),
+        ]);
+
+        return {
+            data: configuration.value,
+            configurationError: configuration.error,
+            environmentVariables: settings.value,
+            environmentVariablesError: settings.error,
+        };
     }
 
     /**
@@ -390,21 +451,13 @@ export class TelescopeService {
                 for await (const slot of client.webApps.listSlots(resourceGroupName, siteName, { abortSignal })) {
                     // the slot resource name is composite ("sitename/slotname"), the display name is its last segment
                     const slotName = slot.name?.split("/").pop() ?? slot.name ?? "unknown";
-                    const environmentVariables = await this.getSlotApplicationSettingsAsync(subscription, resourceGroupName, siteName, slotName, abortSignal);
-
-                    // the Configuration JSON falls back to the environment variables
-                    // when the slot configuration cannot be retrieved
-                    const data = await this.safely(async () => {
-                        const config = await client.webApps.getConfigurationSlot(resourceGroupName, siteName, slotName, { abortSignal });
-                        return JSON.stringify(stripEnvelope(config), null, 4);
-                    }) ?? (environmentVariables ? JSON.stringify(environmentVariables, null, 4) : null);
+                    const details = await this.loadSlotDetails(subscription, resourceGroupName, siteName, slotName, abortSignal, client);
 
                     slots.push({
                         name: slotName,
                         armId: slot.id ?? "",
-                        data,
                         tags: slot.tags ? { ...slot.tags } : null,
-                        environmentVariables,
+                        ...details,
                     });
                 }
 
@@ -415,36 +468,60 @@ export class TelescopeService {
         }
     }
 
-    /** Returns the app settings of a deployment slot, or null if they cannot be retrieved */
+    private async loadSlotDetails(
+        subscription: SubscriptionInfo,
+        resourceGroupName: string,
+        siteName: string,
+        slotName: string,
+        abortSignal: AbortSignal,
+        client: WebSiteManagementClient = this.websiteClient(subscription),
+    ): Promise<Pick<AppResourceInfo, "data" | "configurationError" | "environmentVariables" | "environmentVariablesError">> {
+        const settings = await this.getSlotApplicationSettingsAsync(subscription, resourceGroupName, siteName, slotName, abortSignal);
+
+        // the Configuration JSON falls back to the environment variables
+        // when the slot configuration cannot be retrieved, and the error stays visible
+        const configuration = await this.capture(async () => {
+            const config = await client.webApps.getConfigurationSlot(resourceGroupName, siteName, slotName, { abortSignal });
+            return JSON.stringify(stripEnvelope(config), null, 4);
+        });
+
+        return {
+            data: configuration.value ?? (settings.value ? JSON.stringify(settings.value, null, 4) : null),
+            configurationError: configuration.error,
+            environmentVariables: settings.value,
+            environmentVariablesError: settings.error,
+        };
+    }
+
+    /** Returns the app settings of a deployment slot. A failure is not cached, so the next pass retries. */
     private async getSlotApplicationSettingsAsync(
         subscription: SubscriptionInfo,
         resourceGroupName: string,
         siteName: string,
         slotName: string,
         abortSignal: AbortSignal,
-    ): Promise<Record<string, string> | null> {
+    ): Promise<Loaded<Record<string, string> | null>> {
         const cacheKey = `${subscription.subscriptionId}/${resourceGroupName}/${siteName}#${slotName}`;
         const cached = this.cachedAppSettings(cacheKey);
         if (cached) {
-            return cached;
+            return { value: cached };
         }
 
-        const settings = await this.safely(async () => {
+        const settings = await this.capture(async () => {
             const appSettings = await this.websiteClient(subscription).webApps.listApplicationSettingsSlot(resourceGroupName, siteName, slotName, { abortSignal });
             return appSettings.properties ? { ...appSettings.properties } : null;
         });
 
-        // null means the fetch failed - not caching it lets the next pass retry
-        if (settings) {
-            this.storeAppSettings(cacheKey, settings);
+        if (settings.value) {
+            this.storeAppSettings(cacheKey, settings.value);
         }
 
         return settings;
     }
 
     /**
-     * Returns the environment variables (app settings) of a web/function app,
-     * or null if they cannot be retrieved
+     * Returns the environment variables (app settings) of a web/function app.
+     * A failure is reported and not cached; a successful empty bag is `value: null` with no error.
      */
     private async getEnvironmentVariablesAsync(
         subscription: SubscriptionInfo,
@@ -452,37 +529,39 @@ export class TelescopeService {
         appName: string,
         abortSignal: AbortSignal,
         cacheKey?: string,
-    ): Promise<Record<string, string> | null> {
+    ): Promise<Loaded<Record<string, string> | null>> {
         if (cacheKey) {
             const cached = this.cachedAppSettings(cacheKey);
             if (cached) {
-                return cached;
+                return { value: cached };
             }
         }
 
-        const settings = await this.safely(async () => {
+        const settings = await this.capture(async () => {
             const appSettings = await this.websiteClient(subscription).webApps.listApplicationSettings(resourceGroupName, appName, { abortSignal });
             return appSettings.properties ? { ...appSettings.properties } : null;
         });
 
-        if (settings && cacheKey) {
-            this.storeAppSettings(cacheKey, settings);
+        if (settings.value && cacheKey) {
+            this.storeAppSettings(cacheKey, settings.value);
         }
 
         return settings;
     }
 
-    /** Runs the action, converting any failure into null; a user cancellation still propagates */
-    private async safely<T>(action: () => Promise<T>): Promise<T | null> {
+    /**
+     * Runs the action. Cancellation still propagates. Any other failure becomes
+     * a loaded error, so a 403 is not stored as an empty settings bag.
+     */
+    private async capture<T>(action: () => Promise<T>): Promise<Loaded<T>> {
         try {
-            return await action();
+            return { value: await action() };
         } catch (error) {
             if (error instanceof Error && error.name === "AbortError") {
                 throw error;
             }
 
-            // the optional resource parts are skipped in case of any issue, like the C# original does
-            return null;
+            return { value: null, error: describeLoadFailure(error) };
         }
     }
 
