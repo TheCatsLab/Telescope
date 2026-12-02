@@ -36,6 +36,12 @@ function isAbortError(error: unknown): boolean {
     return error instanceof Error && error.name === "AbortError";
 }
 
+function cancelledBuildError(): Error {
+    const error = new Error("Loading cancelled");
+    error.name = "AbortError";
+    return error;
+}
+
 /**
  * Runs the actions over the items with a bounded worker pool;
  * surfaces the first error after all workers settle.
@@ -320,23 +326,71 @@ export class SearchController {
      */
     private async buildIndex(onBatch?: (batch: ResourceNode[]) => void): Promise<ResourceNode[]> {
         const epoch = this.indexEpoch;
-        const leaves = this.index ?? [];
-        this.index = leaves;
+        const cancellation = this.service.loadingCancellation;
+        let superseded = false;
+
+        // the cache was invalidated, or the user cancelled. A cancelled build must
+        // not mark its partial list complete; an invalidated one must not publish it.
+        const stillCurrent = (): boolean => {
+            if (epoch !== this.indexEpoch) {
+                superseded = true;
+                return false;
+            }
+            if (cancellation !== this.service.loadingCancellation) {
+                throw cancelledBuildError();
+            }
+            return true;
+        };
 
         // the live counter of the tree status line, like the "N apps loaded…" of the VS tool window
         try {
             const roots = await this.provider.getChildren();
+            if (!stillCurrent()) {
+                return this.index ?? [];
+            }
 
             if (roots.some((node) => node.type === ResourceNodeType.SignIn)) {
                 throw new Error("Telescope: sign in to Azure first (Telescope: Sign In to Azure).");
             }
 
+            // Start from an empty list. A retry after cancel used to append onto the
+            // partial index, and groups whose children were already cached were pushed again.
+            const leaves: ResourceNode[] = [];
+            const seen = new Set<string>();
+            this.index = leaves;
+            this.indexLoaded = false;
+
+            const addApps = (apps: readonly ResourceNode[]) => {
+                const fresh = apps.filter((app) => {
+                    const key = app.armId || app.id;
+                    if (seen.has(key)) {
+                        return false;
+                    }
+                    seen.add(key);
+                    return true;
+                });
+                if (fresh.length === 0) {
+                    return;
+                }
+                leaves.push(...fresh);
+                onBatch?.(fresh);
+                this.treeView.message = `${leaves.length} resources loaded…`;
+            };
+
             for (const tenant of roots) {
+                if (!stillCurrent()) {
+                    return leaves;
+                }
+
                 const subscriptions = (await this.provider.getChildren(tenant))
                     .filter((node) => node.type === ResourceNodeType.Subscription);
 
                 // one failed subscription or group must not kill the whole index build
                 await mapLimit(subscriptions, SUBSCRIPTION_CONCURRENCY, async (subscription) => {
+                    if (!stillCurrent()) {
+                        return;
+                    }
+
                     let groups: ResourceNode[];
 
                     try {
@@ -351,15 +405,14 @@ export class SearchController {
                     }
 
                     await mapLimit(groups, GROUP_CONCURRENCY, async (group) => {
+                        if (!stillCurrent()) {
+                            return;
+                        }
+
                         try {
                             const apps = (await this.provider.getChildren(group))
                                 .filter((node) => this.isResourceLeaf(node));
-
-                            if (apps.length > 0) {
-                                leaves.push(...apps);
-                                onBatch?.(apps);
-                                this.treeView.message = `${leaves.length} resources loaded…`;
-                            }
+                            addApps(apps);
                         } catch (error) {
                             if (isAbortError(error)) {
                                 throw error;
@@ -370,7 +423,7 @@ export class SearchController {
                 });
             }
 
-            if (epoch !== this.indexEpoch) {
+            if (!stillCurrent() || superseded) {
                 // the cache was invalidated while building: a newer epoch owns it now,
                 // so this build returns what it has without marking the cache loaded
                 return leaves;

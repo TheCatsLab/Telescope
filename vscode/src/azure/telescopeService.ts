@@ -99,6 +99,10 @@ export class TelescopeService {
     // cancels all the loading operations of the current loading session
     private loadingSession = new AbortController();
 
+    // bumped by cancelLoading so a search index build can tell that its session
+    // was cancelled even though getChildren swallows AbortError and returns []
+    private cancellationEpoch = 0;
+
     private loadingCount = 0;
     private readonly loadingListeners = new Set<(isLoading: boolean) => void>();
 
@@ -116,8 +120,17 @@ export class TelescopeService {
 
     /** Cancels all the loading operations that are currently in progress */
     public cancelLoading(): void {
+        this.cancellationEpoch++;
         this.loadingSession.abort();
         this.loadingSession = new AbortController();
+    }
+
+    /**
+     * The current loading session. A search index build captures this and
+     * refuses to mark a partial index complete when the value changes.
+     */
+    public get loadingCancellation(): number {
+        return this.cancellationEpoch;
     }
 
     /** Reports whether any load is in flight; used to drive the tree busy state */
