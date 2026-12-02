@@ -58,6 +58,9 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
     private ContentCacheRetention _selectedContentCacheRetention;
     private string _treeStatusText;
     private bool _isEmptyState;
+    private bool _filterPatternTimedOut;
+    private bool _matchMarksPatternTimedOut;
+    private string _searchPatternHint;
     private IEnumerable<ScopeSuggestion> _scopeSuggestions;
     private bool _showEnvironmentVariableValues;
     private bool _appliedIsRegex;
@@ -210,6 +213,48 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
             _treeStatusText = value;
             RaisePropertyChanged();
         }
+    }
+
+    /// <summary>
+    /// Set when the active pattern exceeded its match timeout. Empty when the pattern is fine.
+    /// </summary>
+    public string SearchPatternHint
+    {
+        get => _searchPatternHint;
+        private set
+        {
+            if (_searchPatternHint == value)
+                return;
+
+            _searchPatternHint = value;
+            RaisePropertyChanged();
+        }
+    }
+
+    /// <summary>
+    /// Records a timeout from the tree-filter pass. Combined with the editor marks flag.
+    /// Call on the UI thread.
+    /// </summary>
+    internal void SetFilterPatternTimedOut(bool timedOut)
+    {
+        _filterPatternTimedOut = timedOut;
+        UpdateSearchPatternHint();
+    }
+
+    /// <summary>
+    /// Records a timeout from the configuration / list match marks. Call on the UI thread.
+    /// </summary>
+    internal void SetMatchMarksPatternTimedOut(bool timedOut)
+    {
+        _matchMarksPatternTimedOut = timedOut;
+        UpdateSearchPatternHint();
+    }
+
+    private void UpdateSearchPatternHint()
+    {
+        SearchPatternHint = _filterPatternTimedOut || _matchMarksPatternTimedOut
+            ? TelescopeConstants.Filter.PatternTooComplexHint
+            : null;
     }
 
     /// <summary>
@@ -561,9 +606,11 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
 
             Dictionary<ResourceNode, NodeFilterResult> matches = new();
 
+            NodeFilter filter = null;
+
             if (hasQuery)
             {
-                NodeFilter filter = new()
+                filter = new NodeFilter
                 {
                     SearchText = filterOptions.QueryText,
                     FilterByOptions = SelectedFilterOptions,
@@ -609,6 +656,7 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
             _appliedIsRegex = filterOptions.UseRegex;
 
             UpdateFilterFeedback();
+            SetFilterPatternTimedOut(filter?.PatternTimedOut == true);
         }
         finally
         {

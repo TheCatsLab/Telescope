@@ -1,4 +1,5 @@
-﻿using System;
+﻿using Cats.Telescope.VsExtension.Core;
+using System;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
@@ -268,7 +269,32 @@ internal class HighlightableTextBlock
                 if (!GetCaseSensitive(textblock))
                     regexOptions ^= RegexOptions.IgnoreCase;
 
-                var matches = Regex.Split(text, string.Format("({0})", Regex.Escape(toHighlight)), regexOptions);
+                string[] matches;
+
+                try
+                {
+                    // the highlight text is escaped, so this is a literal search; the timeout
+                    // still caps a pathological input the same way the tree filter does
+                    matches = Regex.Split(
+                        text,
+                        string.Format("({0})", Regex.Escape(toHighlight)),
+                        regexOptions,
+                        TelescopeConstants.Filter.MatchTimeout);
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    textblock.Inlines.Clear();
+                    textblock.SetCurrentValue(TextBlock.TextProperty, text);
+                    SetIsBusy(textblock, false);
+                    return;
+                }
+                catch (ArgumentException)
+                {
+                    textblock.Inlines.Clear();
+                    textblock.SetCurrentValue(TextBlock.TextProperty, text);
+                    SetIsBusy(textblock, false);
+                    return;
+                }
 
                 textblock.Inlines.Clear();
 

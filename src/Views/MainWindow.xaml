@@ -672,11 +672,21 @@
                                 </TextBlock>
                             </StackPanel>
 
-                            <TextBlock Text="{Binding TreeStatusText}"
-                                       FontSize="11"
-                                       Opacity="0.65"
-                                       HorizontalAlignment="Right"
-                                       Foreground="{DynamicResource {x:Static vsshell:VsBrushes.ToolWindowTextKey}}"/>
+                            <StackPanel Orientation="Horizontal"
+                                        HorizontalAlignment="Right">
+                                <TextBlock Text="{Binding SearchPatternHint}"
+                                           FontSize="11"
+                                           FontStyle="Italic"
+                                           Margin="0,0,10,0"
+                                           VerticalAlignment="Center"
+                                           Visibility="{Binding SearchPatternHint, Converter={StaticResource NullToCollapsedConverter}}"
+                                           Foreground="{DynamicResource {x:Static vsshell:VsBrushes.ToolWindowTextKey}}"/>
+                                <TextBlock Text="{Binding TreeStatusText}"
+                                           FontSize="11"
+                                           Opacity="0.65"
+                                           VerticalAlignment="Center"
+                                           Foreground="{DynamicResource {x:Static vsshell:VsBrushes.ToolWindowTextKey}}"/>
+                            </StackPanel>
                         </Grid>
                     </StackPanel>
                 </Grid>

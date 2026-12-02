@@ -1,7 +1,9 @@
-﻿using Cats.Telescope.VsExtension.Core.Enums;
+﻿using Cats.Telescope.VsExtension.Core;
+using Cats.Telescope.VsExtension.Core.Enums;
 using Cats.Telescope.VsExtension.Core.Extensions;
 using System;
 using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace Cats.Telescope.VsExtension.Core.Models;
 
@@ -12,6 +14,7 @@ internal class NodeFilter
 {
     private string _effectiveSearchText;
     private Regex _matcher;
+    private int _patternTimedOut;
 
     /// <summary>
     /// Text to filter the nodes by
@@ -30,6 +33,18 @@ internal class NodeFilter
     /// by default it is treated as literal text
     /// </summary>
     public bool IsRegex { get; set; }
+
+    /// <summary>
+    /// Set when a match of <see cref="Matcher"/> exceeds <see cref="TelescopeConstants.Filter.MatchTimeout"/>.
+    /// The pass still finishes with no matches for the input that timed out; the UI turns this
+    /// into <see cref="TelescopeConstants.Filter.PatternTooComplexHint"/>.
+    /// </summary>
+    public bool PatternTimedOut => Volatile.Read(ref _patternTimedOut) != 0;
+
+    /// <summary>
+    /// Records that the current pattern exceeded its match timeout. Safe to call from the matching pass.
+    /// </summary>
+    internal void MarkPatternTimedOut() => Volatile.Write(ref _patternTimedOut, 1);
 
     /// <summary>
     /// Returns the search text as a regex-safe pattern:
@@ -55,7 +70,7 @@ internal class NodeFilter
                     try
                     {
                         // just validate the text is a correct regex pattern - nothing is matched here
-                        Regex.Match(string.Empty, SearchText);
+                        Regex.Match(string.Empty, SearchText, RegexOptions.None, TelescopeConstants.Filter.MatchTimeout);
 
                         _effectiveSearchText = SearchText;
                     }
@@ -83,7 +98,8 @@ internal class NodeFilter
             {
                 _matcher = new Regex(
                     EffectiveSearchText,
-                    StringComparison.IsIgnoreCaseComparison() ? RegexOptions.IgnoreCase : RegexOptions.None);
+                    StringComparison.IsIgnoreCaseComparison() ? RegexOptions.IgnoreCase : RegexOptions.None,
+                    TelescopeConstants.Filter.MatchTimeout);
             }
 
             return _matcher;
