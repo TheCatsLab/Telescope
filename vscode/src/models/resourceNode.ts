@@ -52,6 +52,13 @@ export class ResourceNode {
     /** Child nodes; undefined means "not loaded yet" */
     public children: ResourceNode[] | undefined;
 
+    /**
+     * Bumped by refresh. A load captures the value it started with and does not
+     * write children if refresh has moved on, so a stale Azure response cannot
+     * overwrite the newer load.
+     */
+    public loadGeneration = 0;
+
     /** Results of the active tree filter applied to this node (transient, the port of the C# FilterMatches) */
     public filterMatches?: FilterMatch[];
 

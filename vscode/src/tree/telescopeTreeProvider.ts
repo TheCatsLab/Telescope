@@ -18,6 +18,9 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
 
     private roots: ResourceNode[] | undefined;
 
+    /** Bumped by a full refresh so an in-flight root load cannot republish stale tenants */
+    private rootsGeneration = 0;
+
     // the tree filter driven by the search: non-matching nodes hide,
     // the matching ones wear match-count badges, like the VS tool window
     private activeTreeFilter: NodeFilter | undefined;
@@ -95,45 +98,44 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
     }
 
     public async getChildren(element?: ResourceNode): Promise<ResourceNode[]> {
+        const generation = element ? element.loadGeneration : this.rootsGeneration;
+
         try {
             if (!element) {
-                return this.filterNodes(await this.getRoots());
+                const roots = await this.getRoots(generation);
+                if (generation !== this.rootsGeneration) {
+                    return this.roots ?? [];
+                }
+                return this.filterNodes(roots);
             }
 
             if (element.children !== undefined) {
                 return element.children;
             }
 
-            switch (element.type) {
-                case ResourceNodeType.Tenant:
-                    element.children = await this.loadSubscriptions(element);
-                    break;
-                case ResourceNodeType.Subscription:
-                    element.children = await this.loadResourceGroups(element);
-                    break;
-                case ResourceNodeType.ResourceGroup:
-                    element.children = await this.loadApps(element);
-                    break;
-                case ResourceNodeType.Function:
-                case ResourceNodeType.WebService:
-                    // the deployment slots are loaded lazily, on the first expand of the app node
-                    element.children = await this.loadSlots(element);
-                    break;
-                default:
-                    // Logic Apps have no slots; slot leaves have no children
-                    element.children = [];
-                    break;
+            const children = await this.loadChildren(element);
+            // refresh() bumped the generation while Azure was in flight: keep whatever
+            // the newer load has published (or leave the node unloaded)
+            if (element.loadGeneration !== generation) {
+                return element.children ?? [];
             }
 
+            element.children = children;
             element.loadFailed = false;
             return this.filterNodes(element.children);
         } catch (error) {
             if (error instanceof Error && error.name === "AbortError") {
-                // the loading has been cancelled by the user
-                if (element) {
-                    element.children = [];
-                }
-                return element?.children ?? [];
+                // cancelled loads stay "not loaded" so the next expand tries again.
+                // Caching [] here made the node look empty until a manual Refresh.
+                return [];
+            }
+
+            if (element && element.loadGeneration !== generation) {
+                return element.children ?? [];
+            }
+
+            if (!element && generation !== this.rootsGeneration) {
+                return this.roots ?? [];
             }
 
             // replace the loading placeholder with a retryable error node
@@ -152,8 +154,10 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
     /** Reloads the whole tree or a single node's children */
     public refresh(node?: ResourceNode): void {
         if (!node) {
+            this.rootsGeneration++;
             this.roots = undefined;
         } else {
+            node.loadGeneration++;
             node.children = undefined;
             node.loadFailed = false;
         }
@@ -346,7 +350,25 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
         }
     }
 
-    private async getRoots(): Promise<ResourceNode[]> {
+    private async loadChildren(element: ResourceNode): Promise<ResourceNode[]> {
+        switch (element.type) {
+            case ResourceNodeType.Tenant:
+                return this.loadSubscriptions(element);
+            case ResourceNodeType.Subscription:
+                return this.loadResourceGroups(element);
+            case ResourceNodeType.ResourceGroup:
+                return this.loadApps(element);
+            case ResourceNodeType.Function:
+            case ResourceNodeType.WebService:
+                // the deployment slots are loaded lazily, on the first expand of the app node
+                return this.loadSlots(element);
+            default:
+                // Logic Apps have no slots; slot leaves have no children
+                return [];
+        }
+    }
+
+    private async getRoots(generation: number): Promise<ResourceNode[]> {
         if (this.roots !== undefined) {
             return this.roots;
         }
@@ -356,6 +378,10 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
         }
 
         const tenants: TenantInfo[] = await this.service.getTenantsAsync();
+
+        if (generation !== this.rootsGeneration) {
+            return this.roots ?? [];
+        }
 
         this.roots = tenants.map((tenant) => {
             return new ResourceNode(tenant.tenantId, ResourceNodeType.Tenant, tenant.displayName ?? tenant.tenantId);
