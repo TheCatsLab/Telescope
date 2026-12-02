@@ -172,12 +172,21 @@ export class SearchController {
 
         const currentIndex = (): ResourceNode[] => this.index ?? [];
 
+        let disposed = false;
         let debounce: ReturnType<typeof setTimeout> | undefined;
         const refilter = () => {
+            if (disposed) {
+                return;
+            }
             if (debounce) {
                 clearTimeout(debounce);
             }
-            debounce = setTimeout(() => this.applyFilter(quickPick, currentIndex(), state), 100);
+            debounce = setTimeout(() => {
+                debounce = undefined;
+                if (!disposed) {
+                    this.applyFilter(quickPick, currentIndex(), state);
+                }
+            }, 100);
         };
 
         const updateCount = () => {
@@ -190,19 +199,20 @@ export class SearchController {
         quickPick.onDidTriggerButton((button) => {
             if (button === regexButton) {
                 state.useRegex = !state.useRegex;
-                vscode.workspace.getConfiguration("telescope.filter").update("useRegex", state.useRegex, vscode.ConfigurationTarget.Global);
+                this.saveFilterSetting("useRegex", state.useRegex);
             } else if (button === caseButton) {
                 state.matchCase = !state.matchCase;
-                vscode.workspace.getConfiguration("telescope.filter").update("matchCase", state.matchCase, vscode.ConfigurationTarget.Global);
+                this.saveFilterSetting("matchCase", state.matchCase);
             } else if (button === scopesButton) {
                 void this.pickScopes(state.scopes).then((scopes) => {
-                    if (scopes !== undefined) {
-                        state.scopes = scopes;
-                        const includeConfig = hasFlag(scopes, FilterBy.ResourceData);
-                        vscode.workspace.getConfiguration("telescope.filter").update("searchConfigurationJson", includeConfig, vscode.ConfigurationTarget.Global);
-                        this.applyTitle(quickPick, state);
-                        refilter();
+                    if (disposed || scopes === undefined) {
+                        return;
                     }
+                    state.scopes = scopes;
+                    const includeConfig = hasFlag(scopes, FilterBy.ResourceData);
+                    this.saveFilterSetting("searchConfigurationJson", includeConfig);
+                    this.applyTitle(quickPick, state);
+                    refilter();
                 });
                 return;
             }
@@ -225,7 +235,7 @@ export class SearchController {
             if (chosen?.widenScope !== undefined) {
                 state.scopes |= chosen.widenScope;
                 if (chosen.widenScope === FilterBy.ResourceData) {
-                    vscode.workspace.getConfiguration("telescope.filter").update("searchConfigurationJson", true, vscode.ConfigurationTarget.Global);
+                    this.saveFilterSetting("searchConfigurationJson", true);
                 }
                 this.applyTitle(quickPick, state);
                 refilter();
@@ -248,6 +258,13 @@ export class SearchController {
             void this.revealAndOpen(chosen.node, filter);
         });
         quickPick.onDidHide(() => {
+            // a keystroke in the last 100ms must not filter a disposed pick
+            disposed = true;
+            if (debounce) {
+                clearTimeout(debounce);
+                debounce = undefined;
+            }
+
             quickPick.dispose();
 
             if (this.treeFilterTimer) {
@@ -272,11 +289,17 @@ export class SearchController {
         quickPick.busy = true;
         quickPick.show();
 
-        void this.ensureIndex((batch) => {
+        void this.ensureIndex(() => {
+            if (disposed) {
+                return;
+            }
             updateCount();
             refilter();
         })
             .then(() => {
+                if (disposed) {
+                    return;
+                }
                 quickPick.busy = false;
                 updateCount();
                 refilter();
@@ -288,8 +311,11 @@ export class SearchController {
                 this.provider.expandFilteredMatches();
             })
             .catch((error) => {
-                quickPick.busy = false;
                 console.error("[Telescope] index build failed", error);
+                if (disposed) {
+                    return;
+                }
+                quickPick.busy = false;
 
                 quickPick.placeholder = error instanceof Error && error.name === "AbortError"
                     ? `Loading cancelled - ${currentIndex().length} resources are searchable`
@@ -566,6 +592,21 @@ export class SearchController {
         }
 
         this.scheduleTreeFilter(filter);
+    }
+
+    /**
+     * Persists a search toggle. The settings service can reject (a restricted
+     * remote window, for example); the failure is logged and shown rather than
+     * left as an unhandled rejection.
+     */
+    private saveFilterSetting(key: "useRegex" | "matchCase" | "searchConfigurationJson", value: boolean): void {
+        void vscode.workspace.getConfiguration("telescope.filter")
+            .update(key, value, vscode.ConfigurationTarget.Global)
+            .then(undefined, (error: unknown) => {
+                const detail = error instanceof Error ? error.message : String(error);
+                console.error(`[Telescope] failed to save telescope.filter.${key}`, error);
+                void vscode.window.showWarningMessage(`Telescope: could not save the search setting (${key}). ${detail}`);
+            });
     }
 
     /** Surfaces a regex that exceeded its match budget, the same hint as the C# tool window. */
