@@ -1,7 +1,11 @@
+import { randomBytes } from "crypto";
 import * as vscode from "vscode";
 
+import type { EnvVarRow } from "./envProjection";
+import { projectEnvironmentVariables } from "./envProjection";
 import type { NodeFilter } from "../filtering/nodeFilter";
 import { ResourceNode, ResourceNodeType } from "../models/resourceNode";
+import { isAllowedPortalUrl } from "./portalUrl";
 
 /**
  * The resource details pane of the VS Code port: a webview with the three
@@ -21,7 +25,8 @@ interface DetailsPayload {
     portalUrl: string | null;
     configJson: string | null;
     tags: Record<string, string> | null;
-    envVars: Record<string, string> | null;
+    /** Keys and hidden-value match counts. The values themselves are not part of the page. */
+    envVars: EnvVarRow[] | null;
     /** The active search filter (an already-escaped regex pattern + case mode), or null */
     filter: { pattern: string; ignoreCase: boolean } | null;
 }
@@ -38,11 +43,16 @@ export class DetailsPanel {
 
     private readonly panel: vscode.WebviewPanel;
 
+    /** App-setting values. Sent to the page only after Show values, never in the initial HTML. */
+    private envValues: string[] | null;
+
     private constructor(
         armId: string,
         private payload: DetailsPayload,
+        envValues: string[] | null,
         private readonly extensionUri: vscode.Uri,
     ) {
+        this.envValues = envValues;
         this.panel = vscode.window.createWebviewPanel(
             "telescope.details",
             `${payload.name} — Telescope`,
@@ -60,7 +70,12 @@ export class DetailsPanel {
                 vscode.env.clipboard.writeText(message.text);
                 vscode.window.showInformationMessage("Telescope: copied to the clipboard.");
             } else if (message.type === "open" && message.text !== undefined) {
-                vscode.env.openExternal(vscode.Uri.parse(message.text));
+                // only the portal link this page was given, never an arbitrary URI
+                if (isAllowedPortalUrl(message.text, this.payload.portalUrl)) {
+                    void vscode.env.openExternal(vscode.Uri.parse(message.text));
+                }
+            } else if (message.type === "reveal-env") {
+                void this.panel.webview.postMessage({ type: "env-values", values: this.envValues ?? [] });
             }
         });
 
@@ -77,6 +92,7 @@ export class DetailsPanel {
 
         const subscription = node.parent?.parent;
         const resourceGroup = node.parent;
+        const projected = projectEnvironmentVariables(node.environmentVariables, filter);
         const payload: DetailsPayload = {
             name: node.label,
             kindLabel: kindLabels[node.type] ?? "Resource",
@@ -85,14 +101,16 @@ export class DetailsPanel {
             portalUrl: node.linkToResource ?? null,
             configJson: node.data ?? null,
             tags: node.tags ?? null,
-            envVars: node.environmentVariables ?? null,
+            envVars: projected.rows,
             filter: filter
                 ? { pattern: filter.effectiveSearchText ?? "", ignoreCase: filter.ignoreCase }
                 : null,
         };
 
         if (existing) {
-            // re-render for the new filter, like the VS pane re-highlights as the query changes
+            // re-render for the new filter, like the VS pane re-highlights as the query changes.
+            // values stay off the page until Show values is clicked again
+            existing.envValues = projected.values;
             existing.payload = payload;
             existing.panel.title = `${node.label} — Telescope`;
             existing.panel.webview.html = existing.renderHtml(payload);
@@ -100,7 +118,7 @@ export class DetailsPanel {
             return;
         }
 
-        DetailsPanel.openPanels.set(armId, new DetailsPanel(armId, payload, extensionUri));
+        DetailsPanel.openPanels.set(armId, new DetailsPanel(armId, payload, projected.values, extensionUri));
     }
 
     private renderHtml(payload: DetailsPayload): string {
@@ -542,31 +560,107 @@ export class DetailsPanel {
             el("tags-content").innerHTML = empty("The resource has no tags");
         }
 
-        // Environment variables tab - masked by default, like the VS extension;
-        // masked values are NOT highlighted, so the marks cannot leak secret
-        // positions - a masked value that contains matches gets its mask
-        // highlighted instead, and the tab badge counts those matches
+        // Environment variables tab - masked by default, like the VS extension.
+        // The initial page has keys and match counts only. Values arrive from the
+        // extension after Show values, so they are not in the HTML source.
+        // A masked value that contains matches gets its mask highlighted, and
+        // the tab badge counts those matches.
         let revealed = false;
-        function renderEnv() { renderTable(el("env-content"), DATA.envVars, !revealed); }
+        let envValues = null;
+
+        function envBadgeCount() {
+            if (!DATA.envVars || DATA.envVars.length === 0) { return 0; }
+            let total = 0;
+            for (const row of DATA.envVars) {
+                total += collectMatches(text(row.key), regex).length;
+                total += row.valueMatches || 0;
+            }
+            return total;
+        }
+
+        function renderEnv() {
+            const rows = DATA.envVars || [];
+            if (rows.length === 0) {
+                el("env-content").innerHTML = empty("No environment variables (app settings) available");
+                return;
+            }
+
+            const table = document.createElement("table");
+            const headRow = document.createElement("tr");
+            for (const caption of ["Name", "Value"]) {
+                const head = document.createElement("th");
+                head.textContent = caption;
+                headRow.appendChild(head);
+            }
+            table.appendChild(headRow);
+
+            rows.forEach((row, index) => {
+                const tr = document.createElement("tr");
+                const keyCell = document.createElement("th");
+                appendHighlighted(keyCell, text(row.key), regex);
+                tr.appendChild(keyCell);
+
+                const valueCell = document.createElement("td");
+                valueCell.className = "value";
+                if (!revealed) {
+                    const mask = document.createElement("span");
+                    mask.className = "masked";
+                    mask.textContent = "\\u2022\\u2022\\u2022\\u2022\\u2022\\u2022";
+                    if (row.valueMatches > 0) {
+                        mask.classList.add("hit-mask");
+                        mask.title = row.valueMatches + ' match(es) - use "Show values" to reveal';
+                    }
+                    valueCell.appendChild(mask);
+                } else if (!envValues || text(envValues[index]) === "") {
+                    const hint = document.createElement("span");
+                    hint.className = "masked";
+                    hint.textContent = "(empty)";
+                    valueCell.appendChild(hint);
+                } else {
+                    appendHighlighted(valueCell, text(envValues[index]), regex);
+                }
+                tr.appendChild(valueCell);
+                table.appendChild(tr);
+            });
+
+            el("env-content").replaceChildren(table);
+        }
+
+        window.addEventListener("message", (event) => {
+            const message = event.data;
+            if (!message || message.type !== "env-values" || !Array.isArray(message.values)) { return; }
+            envValues = message.values;
+            revealed = true;
+            const revealButton = el("reveal-values");
+            if (revealButton) { revealButton.textContent = "Hide values"; }
+            renderEnv();
+        });
+
         renderEnv();
-        setBadge("badge-env", DATA.envVars && Object.keys(DATA.envVars).length > 0 ? countInObject(DATA.envVars, regex) : 0);
-        if (DATA.envVars && Object.keys(DATA.envVars).length > 0) {
+        setBadge("badge-env", envBadgeCount());
+        if (DATA.envVars && DATA.envVars.length > 0) {
             el("reveal-values").addEventListener("click", () => {
-                revealed = !revealed;
-                el("reveal-values").textContent = revealed ? "Hide values" : "Show values";
+                if (!revealed) {
+                    vscode.postMessage({ type: "reveal-env" });
+                    return;
+                }
+                revealed = false;
+                el("reveal-values").textContent = "Show values";
                 renderEnv();
             });
             el("copy-env").addEventListener("click", () => {
-                if (!revealed) {
-                    vscode.postMessage({ type: "copy", text: Object.keys(DATA.envVars).join("\\n") });
+                if (!revealed || !envValues) {
+                    vscode.postMessage({ type: "copy", text: DATA.envVars.map((row) => row.key).join("\\n") });
                     return;
                 }
-                vscode.postMessage({ type: "copy", text: Object.entries(DATA.envVars).map(([k, v]) => k + " = " + v).join("\\n") });
+                vscode.postMessage({
+                    type: "copy",
+                    text: DATA.envVars.map((row, index) => row.key + " = " + (envValues[index] ?? "")).join("\\n"),
+                });
             });
         } else {
             el("reveal-values").style.display = "none";
             el("copy-env").style.display = "none";
-            el("env-content").innerHTML = empty("No environment variables (app settings) available");
         }
 
         function renderTable(container, source, maskValues) {
@@ -629,12 +723,7 @@ export class DetailsPanel {
     }
 
     private generateNonce(): string {
-        const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        let nonce = "";
-        for (let i = 0; i < 32; i++) {
-            nonce += chars[Math.floor(Math.random() * chars.length)];
-        }
-        return nonce;
+        return randomBytes(16).toString("hex");
     }
 }
 
