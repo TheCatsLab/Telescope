@@ -1,8 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 
 import { FilterBy } from "../src/filtering/filterBy";
 import { NodeFilter } from "../src/filtering/nodeFilter";
 import { NodeFilterMatcher } from "../src/filtering/nodeFilterMatcher";
+import { disposeRegexWorker } from "../src/filtering/safeRegex";
+
+afterAll(() => {
+    disposeRegexWorker();
+});
 
 // port of src/tests/Cats.Telescope.Filtering.Tests/NodeFilterMatcherTests.cs
 

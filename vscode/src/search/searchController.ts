@@ -5,6 +5,7 @@ import { DetailsPanel } from "../details/detailsPanel";
 import { FilterBy, type FilterByValue, defaultFilterByOptions, filterByLabels, hasFlag } from "../filtering/filterBy";
 import { NodeFilter } from "../filtering/nodeFilter";
 import { NodeFilterMatcher } from "../filtering/nodeFilterMatcher";
+import { PATTERN_TOO_COMPLEX } from "../filtering/safeRegex";
 import { ResourceNode, ResourceNodeType } from "../models/resourceNode";
 import type { TelescopeTreeProvider } from "../tree/telescopeTreeProvider";
 
@@ -100,6 +101,7 @@ export class SearchController {
 
         if (!filter || immediate) {
             this.provider.applyTreeFilter(filter);
+            this.reportPatternTimeout(filter);
             return;
         }
 
@@ -108,6 +110,7 @@ export class SearchController {
             // a build in flight keeps mutating the tree; its completion applies the filter
             if (!this.indexPromise) {
                 this.provider.applyTreeFilter(filter);
+                this.reportPatternTimeout(filter);
             }
         }, 400);
     }
@@ -484,6 +487,15 @@ export class SearchController {
             items.push(item);
         }
 
+        if (filter.patternTimedOut) {
+            // the C# tool window says the pattern is too complex and yields no further matches
+            quickPick.placeholder = PATTERN_TOO_COMPLEX;
+            this.treeView.message = PATTERN_TOO_COMPLEX;
+            quickPick.items = items.length > 0 ? items : [{ label: PATTERN_TOO_COMPLEX, alwaysShow: true }];
+            this.scheduleTreeFilter(filter);
+            return;
+        }
+
         quickPick.items = items.length > 0
             ? items
             : this.indexPromise
@@ -501,6 +513,13 @@ export class SearchController {
         }
 
         this.scheduleTreeFilter(filter);
+    }
+
+    /** Surfaces a regex that exceeded its match budget, the same hint as the C# tool window. */
+    private reportPatternTimeout(filter: NodeFilter | undefined): void {
+        if (filter?.patternTimedOut) {
+            this.treeView.message = PATTERN_TOO_COMPLEX;
+        }
     }
 
     private toItem(node: ResourceNode): SearchItem {

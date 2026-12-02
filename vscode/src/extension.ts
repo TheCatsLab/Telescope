@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 
 import { signIn } from "./azure/auth";
+import { disposeRegexWorker } from "./filtering/safeRegex";
 import { TelescopeService } from "./azure/telescopeService";
 import { DetailsPanel } from "./details/detailsPanel";
 import { ResourceNode, ResourceNodeType } from "./models/resourceNode";
@@ -122,7 +123,8 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export function deactivate(): void {
-    // nothing to clean up beyond the subscriptions
+    // kill a regex worker that may still be inside a timed-out match
+    disposeRegexWorker();
 }
 
 function isActableNode(node: ResourceNode): boolean {
