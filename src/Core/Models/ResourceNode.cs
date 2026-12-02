@@ -1,5 +1,6 @@
 ﻿using Cats.Telescope.VsExtension.Core.Enums;
 using Cats.Telescope.VsExtension.Core.Extensions;
+using Cats.Telescope.VsExtension.Core.Utils;
 using Cats.Telescope.VsExtension.Mvvm.Commands;
 using Microsoft.VisualStudio.Shell;
 using System;
@@ -19,11 +20,8 @@ internal class ResourceNode : ViewModelBase
     #region Fields
 
     private Func<Task<IEnumerable<ResourceNode>>> _loadMoreAction;
-    private Func<Task<string>> _dataLoader;
-    private Func<Task<Dictionary<string, string>>> _environmentVariablesLoader;
-    private Task<string> _dataLoadTask;
-    private Task<Dictionary<string, string>> _environmentVariablesLoadTask;
-    private readonly object _detailsSync = new();
+    private readonly RetryableLoad<string> _dataLoad = new();
+    private readonly RetryableLoad<Dictionary<string, string>> _environmentVariablesLoad = new();
     private string _data;
     private Dictionary<string, string> _environmentVariables;
     private ObservableCollection<ResourceNode> _resourceNodes;
@@ -124,8 +122,8 @@ internal class ResourceNode : ViewModelBase
     /// </summary>
     public Func<Task<string>> DataLoader
     {
-        get => _dataLoader;
-        set => _dataLoader = value;
+        get => _dataLoad.Loader;
+        set => _dataLoad.Loader = value;
     }
 
     /// <summary>
@@ -158,8 +156,8 @@ internal class ResourceNode : ViewModelBase
     /// </summary>
     public Func<Task<Dictionary<string, string>>> EnvironmentVariablesLoader
     {
-        get => _environmentVariablesLoader;
-        set => _environmentVariablesLoader = value;
+        get => _environmentVariablesLoad.Loader;
+        set => _environmentVariablesLoad.Loader = value;
     }
 
     /// <summary>
@@ -303,84 +301,35 @@ internal class ResourceNode : ViewModelBase
     #region Methods
 
     /// <summary>
-    /// Materializes <see cref="Data"/>; concurrent callers share the same load
+    /// Materializes <see cref="Data"/>; concurrent callers share the same load.
+    /// A failure or cancellation is not memoized — the loader is restored so the next call retries.
     /// </summary>
-    public Task<string> EnsureDataAsync()
-    {
-        lock (_detailsSync)
-        {
-            if (_data != null)
-                return Task.FromResult(_data);
+    public Task<string> EnsureDataAsync() => _dataLoad.EnsureAsync(PublishDataAsync);
 
-            return _dataLoadTask ??= LoadDataCoreAsync();
-        }
+    /// <summary>
+    /// Materializes <see cref="EnvironmentVariables"/>; concurrent callers share the same load.
+    /// A failure or cancellation is not memoized — the loader is restored so the next call retries.
+    /// </summary>
+    public Task<Dictionary<string, string>> EnsureEnvironmentVariablesAsync()
+        => _environmentVariablesLoad.EnsureAsync(PublishEnvironmentVariablesAsync);
+
+    /// <summary>
+    /// Publishes configuration JSON on the UI thread. Runs outside the load lock, so the
+    /// thread switch cannot deadlock against a caller that already holds it.
+    /// </summary>
+    private async Task PublishDataAsync(string data)
+    {
+        await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+        Data = data;
     }
 
     /// <summary>
-    /// Materializes <see cref="EnvironmentVariables"/>; concurrent callers share the same load
+    /// Publishes app settings on the UI thread. Same threading rules as <see cref="PublishDataAsync"/>.
     /// </summary>
-    public Task<Dictionary<string, string>> EnsureEnvironmentVariablesAsync()
+    private async Task PublishEnvironmentVariablesAsync(Dictionary<string, string> environmentVariables)
     {
-        lock (_detailsSync)
-        {
-            if (_environmentVariables != null)
-                return Task.FromResult(_environmentVariables);
-
-            return _environmentVariablesLoadTask ??= LoadEnvironmentVariablesCoreAsync();
-        }
-    }
-
-    private async Task<string> LoadDataCoreAsync()
-    {
-        // take the loader out of the field so its closure (and the payload it captured)
-        // is released as soon as the data has been produced
-        Func<Task<string>> loader = _dataLoader;
-        _dataLoader = null;
-
-        string data = null;
-
-        if (loader != null)
-        {
-            try
-            {
-                data = await loader();
-            }
-            catch
-            {
-                // the configuration is not critical - the details pane just stays empty
-            }
-        }
-
-        // both properties are bound to the UI, so assign them on the main thread
-        await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
-        Data = data;
-
-        return data;
-    }
-
-    private async Task<Dictionary<string, string>> LoadEnvironmentVariablesCoreAsync()
-    {
-        Func<Task<Dictionary<string, string>>> loader = _environmentVariablesLoader;
-        _environmentVariablesLoader = null;
-
-        Dictionary<string, string> environmentVariables = null;
-
-        if (loader != null)
-        {
-            try
-            {
-                environmentVariables = await loader();
-            }
-            catch
-            {
-                // app settings are not critical for the app representation
-            }
-        }
-
         await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
         EnvironmentVariables = environmentVariables;
-
-        return environmentVariables;
     }
 
     /// <summary>
