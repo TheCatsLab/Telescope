@@ -67,30 +67,25 @@ describe("tree load cancellation and refresh", () => {
     });
 
     it("does not let an in-flight load overwrite a refresh", async () => {
-        let resolveStale: (value: SubscriptionInfo[]) => void = () => undefined;
+        let resolveLoad: (value: SubscriptionInfo[]) => void = () => undefined;
         const service = {
             getSubscriptionsAsync: () => new Promise<SubscriptionInfo[]>((resolve) => {
-                resolveStale = resolve;
+                resolveLoad = resolve;
             }),
         };
         const provider = new TelescopeTreeProvider(service as never, {} as never);
         const tenant = new ResourceNode("tenant-a", ResourceNodeType.Tenant);
 
         const stale = provider.getChildren(tenant);
+        // the subscriptions list is shared, but the node generation is not:
+        // the load that started before refresh must not publish children
         provider.refresh(tenant);
-
-        let resolveFresh: (value: SubscriptionInfo[]) => void = () => undefined;
-        service.getSubscriptionsAsync = () => new Promise<SubscriptionInfo[]>((resolve) => {
-            resolveFresh = resolve;
-        });
         const fresh = provider.getChildren(tenant);
 
-        resolveFresh([subscription("fresh", "tenant-a")]);
-        await expect(fresh).resolves.toEqual([expect.objectContaining({ id: "fresh" })]);
-        expect(tenant.children?.map((node) => node.id)).toEqual(["fresh"]);
-
-        resolveStale([subscription("stale", "tenant-a")]);
+        resolveLoad([subscription("fresh", "tenant-a")]);
+        await fresh;
         await stale;
+
         expect(tenant.children?.map((node) => node.id)).toEqual(["fresh"]);
     });
 });

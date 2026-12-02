@@ -21,6 +21,13 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
     /** Bumped by a full refresh so an in-flight root load cannot republish stale tenants */
     private rootsGeneration = 0;
 
+    /**
+     * One subscriptions list per loading session. Expanding each tenant used to
+     * list every subscription again. Cleared on Refresh (and therefore on sign-in,
+     * which refreshes) and when the list request fails.
+     */
+    private subscriptionsTask: Promise<SubscriptionInfo[]> | undefined;
+
     // the tree filter driven by the search: non-matching nodes hide,
     // the matching ones wear match-count badges, like the VS tool window
     private activeTreeFilter: NodeFilter | undefined;
@@ -156,6 +163,7 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
         if (!node) {
             this.rootsGeneration++;
             this.roots = undefined;
+            this.subscriptionsTask = undefined;
         } else {
             node.loadGeneration++;
             node.children = undefined;
@@ -394,8 +402,25 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
         return this.roots;
     }
 
+    private subscriptionsOnce(): Promise<SubscriptionInfo[]> {
+        if (!this.subscriptionsTask) {
+            const task = this.service.getSubscriptionsAsync().then(
+                (subscriptions) => subscriptions,
+                (error: unknown) => {
+                    if (this.subscriptionsTask === task) {
+                        this.subscriptionsTask = undefined;
+                    }
+                    throw error;
+                },
+            );
+            this.subscriptionsTask = task;
+        }
+
+        return this.subscriptionsTask;
+    }
+
     private async loadSubscriptions(tenant: ResourceNode): Promise<ResourceNode[]> {
-        const subscriptions = await this.service.getSubscriptionsAsync();
+        const subscriptions = await this.subscriptionsOnce();
 
         return subscriptions
             .filter((subscription) => subscription.tenantId === tenant.id)
