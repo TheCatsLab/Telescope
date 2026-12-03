@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - performance
+      - vscode-ext
+  pull_request:
+    branches:
+      - main
+      - performance
+      - vscode-ext
+
+permissions:
+  contents: read
+
+jobs:
+  vscode:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: vscode
+    steps:
+      - uses: actions/checkout@v4
+      # @azure/identity (and the rest of the Azure SDK this port bundles) requires Node >= 22.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: vscode/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npx vitest run
+      - run: node esbuild.js --production
+
+  filter-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      # The VSIX project (src/Cats.Telescope.VsExtension.csproj) is a non-SDK
+      # Visual Studio extension targeting .NET Framework 4.8. It imports
+      # Microsoft.VsSDK.targets from a Visual Studio installation, which
+      # GitHub-hosted runners do not include, so the solution is not built
+      # here. Cats.Telescope.Filtering.Tests is SDK-style net10.0 and does
+      # not reference Visual Studio assemblies.
+      - name: Test Cats.Telescope.Filtering.Tests
+        run: dotnet test src/tests/Cats.Telescope.Filtering.Tests/Cats.Telescope.Filtering.Tests.csproj --configuration Release
