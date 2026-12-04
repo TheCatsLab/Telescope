@@ -369,12 +369,9 @@ internal class TelescopeService : IDisposable
                     // several times the string and would sit in every not-yet-inspected node
                     string rawData = app.Data.Properties?.ToString();
 
-                    // the kind is read from the properties once, right here; the parse result
-                    // is discarded with the loop iteration and only the raw string is retained
-                    var kind = rawData is null ? "app" : JValue.Parse(rawData).Value<string>("kind") ?? "app";
-
-                    // the kind can contain several comma-separated values, e.g. "functionapp,linux"
-                    ResourceNodeType nodeType = kind.Contains("functionapp") ? ResourceNodeType.Function : ResourceNodeType.WebService;
+                    // kind is a top-level ARM envelope field (functionapp,linux), not a
+                    // property inside the site configuration JSON
+                    ResourceNodeType nodeType = WebSiteKindClassifier.Classify(app.Data.Kind);
 
                     // the slots of the app are loaded lazily when the node is expanded;
                     // the closure outlives this loading session, so it passes CancellationToken.None -
@@ -395,7 +392,7 @@ internal class TelescopeService : IDisposable
                                 ? null
                                 : () => Task.FromResult(FormatJson(rawData)),
                             Tags = app.Data.Tags?.ToDictionary(kvp => kvp.Key, kvp => kvp.Value),
-                            EnvironmentVariablesLoader = () => GetEnvironmentVariablesAsync(appId, SessionToken)
+                            EnvironmentVariablesLoader = () => GetEnvironmentVariablesOrThrowAsync(appId, SessionToken)
                         });
 
                     cancellationToken.ThrowIfCancellationRequested();
@@ -415,12 +412,12 @@ internal class TelescopeService : IDisposable
     }
 
     /// <summary>
-    /// Returns the environment variables (app settings) of a web app, or null if they cannot be retrieved
+    /// Returns the environment variables (app settings) of a web app.
+    /// A failure is reported and not cached; a successful empty bag is <c>value: null</c> with no error.
     /// </summary>
     /// <param name="siteId">id of a Microsoft.Web/sites resource</param>
     /// <param name="cancellationToken"></param>
-    /// <returns></returns>
-    private async Task<Dictionary<string, string>> GetEnvironmentVariablesAsync(ResourceIdentifier siteId, CancellationToken cancellationToken = default)
+    private async Task<Loaded<Dictionary<string, string>>> GetEnvironmentVariablesAsync(ResourceIdentifier siteId, CancellationToken cancellationToken = default)
     {
         // the session cache serves the search scope without re-requesting settings that
         // were already fetched - including after a Refresh recreated the nodes
@@ -431,7 +428,7 @@ internal class TelescopeService : IDisposable
         bool cachingEnabled = _contentCacheRetention != ContentCacheRetention.DoNotStore;
 
         if (_settingsCache.TryGet(cacheKey, out Dictionary<string, string> cached))
-            return cached;
+            return Loaded<Dictionary<string, string>>.Ok(cached);
 
         // this overload serves the deferred loader of a selected node - it runs outside
         // any other gated method, so it takes its own slot; the slot-based overload below
@@ -441,12 +438,12 @@ internal class TelescopeService : IDisposable
         {
             WebSiteResource site = _armClient.GetWebSiteResource(siteId);
 
-            Dictionary<string, string> settings = await FetchEnvironmentVariablesAsync(() => site.GetApplicationSettingsAsync(cancellationToken)).ConfigureAwait(false);
+            Loaded<Dictionary<string, string>> settings = await FetchEnvironmentVariablesAsync(() => site.GetApplicationSettingsAsync(cancellationToken)).ConfigureAwait(false);
 
-            // null means the fetch failed - not caching it lets the next pass retry;
-            // the retention policy gates whether anything is cached at all
-            if (settings != null && cachingEnabled)
-                _settingsCache.Set(cacheKey, settings);
+            // failures are not cached, so the next pass retries; the retention policy gates
+            // whether a successful bag is stored at all
+            if (!settings.Failed && settings.Value != null && cachingEnabled)
+                _settingsCache.Set(cacheKey, settings.Value);
 
             return settings;
         }
@@ -457,33 +454,64 @@ internal class TelescopeService : IDisposable
     }
 
     /// <summary>
-    /// Returns the environment variables (app settings) of a web app deployment slot, or null if they cannot be retrieved
+    /// Detail-loader entry point: unwraps <see cref="Loaded{T}"/> so a 403 becomes a
+    /// <see cref="DetailLoadException"/> instead of a silent empty bag.
+    /// </summary>
+    private async Task<Dictionary<string, string>> GetEnvironmentVariablesOrThrowAsync(ResourceIdentifier siteId, CancellationToken cancellationToken)
+    {
+        Loaded<Dictionary<string, string>> loaded = await GetEnvironmentVariablesAsync(siteId, cancellationToken).ConfigureAwait(false);
+        return UnwrapOrThrow(loaded);
+    }
+
+    /// <summary>
+    /// Returns the environment variables (app settings) of a web app deployment slot.
     /// </summary>
     /// <param name="slot">the slot resource</param>
     /// <param name="cancellationToken"></param>
-    /// <returns></returns>
-    private Task<Dictionary<string, string>> GetEnvironmentVariablesAsync(WebSiteSlotResource slot, CancellationToken cancellationToken = default)
+    private Task<Loaded<Dictionary<string, string>>> GetEnvironmentVariablesAsync(WebSiteSlotResource slot, CancellationToken cancellationToken = default)
     {
         return FetchEnvironmentVariablesAsync(() => slot.GetApplicationSettingsSlotAsync(cancellationToken));
     }
 
+    private async Task<Dictionary<string, string>> GetEnvironmentVariablesOrThrowAsync(WebSiteSlotResource slot, CancellationToken cancellationToken)
+    {
+        Loaded<Dictionary<string, string>> loaded = await GetEnvironmentVariablesAsync(slot, cancellationToken).ConfigureAwait(false);
+        return UnwrapOrThrow(loaded);
+    }
+
     /// <summary>
-    /// Fetches the environment variables (app settings) using the passed <paramref name="fetch"/> delegate,
-    /// or returns null if they cannot be retrieved
+    /// Fetches the environment variables (app settings) using the passed <paramref name="fetch"/> delegate.
+    /// Cancellation still propagates. Any other failure becomes a loaded error.
     /// </summary>
-    private async Task<Dictionary<string, string>> FetchEnvironmentVariablesAsync(Func<Task<Response<AppServiceConfigurationDictionary>>> fetch)
+    private static async Task<Loaded<Dictionary<string, string>>> FetchEnvironmentVariablesAsync(Func<Task<Response<AppServiceConfigurationDictionary>>> fetch)
     {
         try
         {
             Response<AppServiceConfigurationDictionary> appSettings = await fetch().ConfigureAwait(false);
 
-            return appSettings?.Value?.Properties?.ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
+            // a missing properties bag is a genuine empty result - never a load failure
+            Dictionary<string, string> settings = appSettings?.Value?.Properties is { } properties
+                ? properties.ToDictionary(kvp => kvp.Key, kvp => kvp.Value)
+                : new Dictionary<string, string>();
+
+            return Loaded<Dictionary<string, string>>.Ok(settings);
         }
-        catch
+        catch (OperationCanceledException)
         {
-            // the environment variables are not critical for the app representation, so just skip them in case of any issue
-            return null;
+            throw;
         }
+        catch (Exception ex)
+        {
+            return Loaded<Dictionary<string, string>>.Fail(LoadFailure.Describe(ex));
+        }
+    }
+
+    private static T UnwrapOrThrow<T>(Loaded<T> loaded)
+    {
+        if (loaded.Failed)
+            throw LoadFailure.AsException(loaded.Error);
+
+        return loaded.Value;
     }
 
     /// <summary>
@@ -518,18 +546,51 @@ internal class TelescopeService : IDisposable
                     // the slot resource name is composite("sitename/slotname"), the display name is its last segment
                     string slotName = slot.Data?.Id?.Name ?? slot.Data?.Name?.Split('/').Last() ?? "unknown";
 
-                    Dictionary<string, string> environmentVariables = await GetEnvironmentVariablesAsync(slot, cancellationToken).ConfigureAwait(false);
+                    Loaded<Dictionary<string, string>> environmentVariables = await GetEnvironmentVariablesAsync(slot, cancellationToken).ConfigureAwait(false);
+                    Loaded<string> configuration = await GetSlotConfigJsonAsync(slot, cancellationToken).ConfigureAwait(false);
 
                     slots ??= new List<DeploymentSlotInfo>();
 
-                    slots.Add(new DeploymentSlotInfo(slotName)
+                    DeploymentSlotInfo slotInfo = new(slotName)
                     {
                         ArmId = slot.Data?.Id?.ToString(),
-                        Data = await GetSlotConfigJsonAsync(slot, cancellationToken).ConfigureAwait(false)
-                               ?? GetEnvironmentVariablesJson(environmentVariables),
-                        Tags = slot.Data?.Tags?.ToDictionary(kvp => kvp.Key, kvp => kvp.Value),
-                        EnvironmentVariables = environmentVariables
-                    });
+                        Tags = slot.Data?.Tags?.ToDictionary(kvp => kvp.Key, kvp => kvp.Value)
+                    };
+
+                    // WebSiteSlotResource is captured only for a retry loader after a failure;
+                    // a successful load keeps neither the SDK handle nor a settings error
+                    if (environmentVariables.Failed)
+                    {
+                        slotInfo.EnvironmentVariablesError = environmentVariables.Error;
+                        WebSiteSlotResource slotForRetry = slot;
+                        slotInfo.EnvironmentVariablesLoader = () => GetEnvironmentVariablesOrThrowAsync(slotForRetry, CancellationToken.None);
+                    }
+                    else
+                    {
+                        slotInfo.EnvironmentVariables = environmentVariables.Value;
+                    }
+
+                    if (configuration.Failed)
+                    {
+                        string fallback = GetEnvironmentVariablesJson(environmentVariables.Value);
+                        if (fallback != null)
+                        {
+                            // the JSON tab still has content from the settings bag
+                            slotInfo.Data = fallback;
+                        }
+                        else
+                        {
+                            slotInfo.ConfigurationError = configuration.Error;
+                            WebSiteSlotResource slotForRetry = slot;
+                            slotInfo.DataLoader = () => GetSlotConfigJsonOrThrowAsync(slotForRetry, CancellationToken.None);
+                        }
+                    }
+                    else
+                    {
+                        slotInfo.Data = configuration.Value ?? GetEnvironmentVariablesJson(environmentVariables.Value);
+                    }
+
+                    slots.Add(slotInfo);
 
                     cancellationToken.ThrowIfCancellationRequested();
                 }
@@ -568,23 +629,35 @@ internal class TelescopeService : IDisposable
     }
 
     /// <summary>
-    /// Returns the slot configuration serialized as an indented JSON string, or null if it cannot be retrieved
+    /// Returns the slot configuration serialized as an indented JSON string.
+    /// A missing configuration is a successful null; a 403 (or similar) is a loaded error.
     /// </summary>
-    private static async Task<string> GetSlotConfigJsonAsync(WebSiteSlotResource slot, CancellationToken cancellationToken)
+    private static async Task<Loaded<string>> GetSlotConfigJsonAsync(WebSiteSlotResource slot, CancellationToken cancellationToken)
     {
         try
         {
             // the SDK exposes only the sync variant - it runs off the UI thread here
             WebSiteSlotConfigResource config = await Task.Run(() => slot.GetWebSiteSlotConfig(), cancellationToken).ConfigureAwait(false);
 
-            return config.HasData && config.Data is not null
+            string json = config.HasData && config.Data is not null
                 ? JToken.FromObject(config.Data).ToString(Newtonsoft.Json.Formatting.Indented)
                 : null;
+
+            return Loaded<string>.Ok(json);
         }
-        catch
+        catch (OperationCanceledException)
         {
-            // the configuration is not critical for the slot representation, the JSON tab just stays empty
-            return null;
+            throw;
         }
+        catch (Exception ex)
+        {
+            return Loaded<string>.Fail(LoadFailure.Describe(ex));
+        }
+    }
+
+    private static async Task<string> GetSlotConfigJsonOrThrowAsync(WebSiteSlotResource slot, CancellationToken cancellationToken)
+    {
+        Loaded<string> loaded = await GetSlotConfigJsonAsync(slot, cancellationToken).ConfigureAwait(false);
+        return UnwrapOrThrow(loaded);
     }
 }

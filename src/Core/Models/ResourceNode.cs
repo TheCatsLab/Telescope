@@ -24,6 +24,8 @@ internal class ResourceNode : ViewModelBase
     private readonly RetryableLoad<Dictionary<string, string>> _environmentVariablesLoad = new();
     private string _data;
     private Dictionary<string, string> _environmentVariables;
+    private string _configurationError;
+    private string _environmentVariablesError;
     private ObservableCollection<ResourceNode> _resourceNodes;
     private bool _isLoaded;
     private bool _isVisible;
@@ -59,6 +61,7 @@ internal class ResourceNode : ViewModelBase
 
         ExpandCommand = new AsyncRelayCommand(OnExpandAsync);
         RetryCommand = new RelayCommand(_ => true, _ => ParentNode?.RetryLoad());
+        RetryDetailsCommand = new AsyncRelayCommand(RetryDetailsAsync, _ => HasDetailLoadError);
     }
 
     #endregion
@@ -74,6 +77,11 @@ internal class ResourceNode : ViewModelBase
     /// Command to retry the failed loading; used by the error placeholder nodes
     /// </summary>
     public RelayCommand RetryCommand { get; }
+
+    /// <summary>
+    /// Retries a failed configuration or app-settings load in the details pane
+    /// </summary>
+    public AsyncRelayCommand RetryDetailsCommand { get; }
 
     #endregion
 
@@ -113,6 +121,7 @@ internal class ResourceNode : ViewModelBase
         {
             _data = value;
             RaisePropertyChanged();
+            RaisePropertyChanged(nameof(IsConfigurationPaneVisible));
         }
     }
 
@@ -138,7 +147,8 @@ internal class ResourceNode : ViewModelBase
 
     /// <summary>
     /// Resource environment variables (app settings); materialized on demand by
-    /// <see cref="EnsureEnvironmentVariablesAsync"/> when a loader is set
+    /// <see cref="EnsureEnvironmentVariablesAsync"/> when a loader is set.
+    /// Null with no <see cref="EnvironmentVariablesError"/> is a genuine empty bag.
     /// </summary>
     public Dictionary<string, string> EnvironmentVariables
     {
@@ -147,8 +157,59 @@ internal class ResourceNode : ViewModelBase
         {
             _environmentVariables = value;
             RaisePropertyChanged();
+            RaisePropertyChanged(nameof(IsEnvironmentVariablesPaneVisible));
         }
     }
+
+    /// <summary>
+    /// Set when app settings failed to load, so an empty tab is not mistaken for no settings
+    /// </summary>
+    public string EnvironmentVariablesError
+    {
+        get => _environmentVariablesError;
+        set
+        {
+            _environmentVariablesError = value;
+            RaisePropertyChanged();
+            RaisePropertyChanged(nameof(IsEnvironmentVariablesPaneVisible));
+            RaisePropertyChanged(nameof(HasDetailLoadError));
+            RetryDetailsCommand?.RaiseCanExecuteChanged();
+        }
+    }
+
+    /// <summary>
+    /// Set when configuration JSON failed to load, so an empty tab is not mistaken for no configuration
+    /// </summary>
+    public string ConfigurationError
+    {
+        get => _configurationError;
+        set
+        {
+            _configurationError = value;
+            RaisePropertyChanged();
+            RaisePropertyChanged(nameof(IsConfigurationPaneVisible));
+            RaisePropertyChanged(nameof(HasDetailLoadError));
+            RetryDetailsCommand?.RaiseCanExecuteChanged();
+        }
+    }
+
+    /// <summary>
+    /// True when the details pane has a failed optional load that can be retried
+    /// </summary>
+    public bool HasDetailLoadError =>
+        !string.IsNullOrEmpty(ConfigurationError) || !string.IsNullOrEmpty(EnvironmentVariablesError);
+
+    /// <summary>
+    /// Shows the configuration tab for loaded JSON, a completed empty load, or a visible failure
+    /// </summary>
+    public bool IsConfigurationPaneVisible =>
+        !string.IsNullOrEmpty(ConfigurationError) || Data != null || _dataLoad.HasValue;
+
+    /// <summary>
+    /// Shows the environment variables tab for loaded settings, a completed empty load, or a visible failure
+    /// </summary>
+    public bool IsEnvironmentVariablesPaneVisible =>
+        !string.IsNullOrEmpty(EnvironmentVariablesError) || EnvironmentVariables != null || _environmentVariablesLoad.HasValue;
 
     /// <summary>
     /// Loads the environment variables on demand; they cost an extra ARM request per
@@ -304,14 +365,27 @@ internal class ResourceNode : ViewModelBase
     /// Materializes <see cref="Data"/>; concurrent callers share the same load.
     /// A failure or cancellation is not memoized — the loader is restored so the next call retries.
     /// </summary>
-    public Task<string> EnsureDataAsync() => _dataLoad.EnsureAsync(PublishDataAsync);
+    public Task<string> EnsureDataAsync()
+        => _dataLoad.EnsureAsync(PublishDataAsync, PublishConfigurationFailureAsync);
 
     /// <summary>
     /// Materializes <see cref="EnvironmentVariables"/>; concurrent callers share the same load.
     /// A failure or cancellation is not memoized — the loader is restored so the next call retries.
     /// </summary>
     public Task<Dictionary<string, string>> EnsureEnvironmentVariablesAsync()
-        => _environmentVariablesLoad.EnsureAsync(PublishEnvironmentVariablesAsync);
+        => _environmentVariablesLoad.EnsureAsync(PublishEnvironmentVariablesAsync, PublishEnvironmentVariablesFailureAsync);
+
+    /// <summary>
+    /// Retries the detail loads that currently show an error in the pane
+    /// </summary>
+    public async Task RetryDetailsAsync(object parameter)
+    {
+        if (!string.IsNullOrEmpty(ConfigurationError) || (Data is null && DataLoader != null))
+            await EnsureDataAsync().ConfigureAwait(true);
+
+        if (!string.IsNullOrEmpty(EnvironmentVariablesError) || (EnvironmentVariables is null && EnvironmentVariablesLoader != null && !_environmentVariablesLoad.HasValue))
+            await EnsureEnvironmentVariablesAsync().ConfigureAwait(true);
+    }
 
     /// <summary>
     /// Publishes configuration JSON on the UI thread. Runs outside the load lock, so the
@@ -320,7 +394,9 @@ internal class ResourceNode : ViewModelBase
     private async Task PublishDataAsync(string data)
     {
         await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+        ConfigurationError = null;
         Data = data;
+        RaisePropertyChanged(nameof(IsConfigurationPaneVisible));
     }
 
     /// <summary>
@@ -329,7 +405,30 @@ internal class ResourceNode : ViewModelBase
     private async Task PublishEnvironmentVariablesAsync(Dictionary<string, string> environmentVariables)
     {
         await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+        EnvironmentVariablesError = null;
         EnvironmentVariables = environmentVariables;
+        RaisePropertyChanged(nameof(IsEnvironmentVariablesPaneVisible));
+    }
+
+    private async Task PublishConfigurationFailureAsync(Exception exception)
+    {
+        await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+        ConfigurationError = DescribeDetailFailure(exception);
+        RaisePropertyChanged(nameof(IsConfigurationPaneVisible));
+    }
+
+    private async Task PublishEnvironmentVariablesFailureAsync(Exception exception)
+    {
+        await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+        EnvironmentVariablesError = DescribeDetailFailure(exception);
+        RaisePropertyChanged(nameof(IsEnvironmentVariablesPaneVisible));
+    }
+
+    private static string DescribeDetailFailure(Exception exception)
+    {
+        return exception is DetailLoadException detail
+            ? detail.Message
+            : LoadFailure.Describe(exception);
     }
 
     /// <summary>
