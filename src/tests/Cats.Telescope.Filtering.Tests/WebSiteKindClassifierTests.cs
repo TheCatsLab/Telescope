@@ -11,6 +11,8 @@ public class WebSiteKindClassifierTests
     [InlineData("functionapp,linux")]
     [InlineData("functionapp,linux,container")]
     [InlineData("app,functionapp")]
+    [InlineData("functionapp,workflowapp")]
+    [InlineData("FunctionApp,WorkflowApp")]
     [InlineData("FUNCTIONAPP")]
     [InlineData("FunctionApp,Linux")]
     public void Classify_FunctionAppKinds_AreFunctions(string kind)
