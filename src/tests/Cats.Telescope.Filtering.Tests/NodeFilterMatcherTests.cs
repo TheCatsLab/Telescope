@@ -2,6 +2,8 @@ using Cats.Telescope.VsExtension.Core.Enums;
 using Cats.Telescope.VsExtension.Core.Models;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading.Tasks;
 using Xunit;
 
 namespace Cats.Telescope.Filtering.Tests;
@@ -80,6 +82,43 @@ public class NodeFilterMatcherTests
         NodeFilterResult result = NodeFilterMatcher.MatchesCount(ResourceId, "no such symbol here", null, null, filter);
 
         Assert.False(result.Success);
+    }
+
+    #endregion
+
+    #region Match timeout
+
+    [Fact(Timeout = 15000)]
+    public async Task MatchesCount_CatastrophicPattern_TimesOutWithNoMatches()
+    {
+        // ^(a+)+$ against a string of a's that cannot match forces catastrophic
+        // backtracking. The match timeout must cut it off and yield no matches
+        // instead of hanging the filter pass (and, in the extension, the UI thread).
+        // the name alternative matches immediately; the data alternative cannot and backtracks
+        await Task.Yield();
+        string data = new string('a', 28) + "!";
+        NodeFilter filter = MakeFilter(@"invoice|(a+)+$", FilterBy.ResourceName | FilterBy.ResourceData, isRegex: true);
+
+        Stopwatch stopwatch = Stopwatch.StartNew();
+        NodeFilterResult result = NodeFilterMatcher.MatchesCount("invoice", data, null, null, filter);
+        stopwatch.Stop();
+
+        Assert.True(filter.PatternTimedOut);
+        Assert.True(result.Success);
+        Assert.Equal(1, result.Matches.Find(m => m.By == FilterBy.ResourceName).Count);
+        Assert.DoesNotContain(result.Matches, m => m.By == FilterBy.ResourceData);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5), $"match ran for {stopwatch.Elapsed}");
+    }
+
+    [Fact]
+    public void MatchesCount_OrdinaryPattern_DoesNotReportTimeout()
+    {
+        NodeFilter filter = MakeFilter("invoice", FilterBy.ResourceName | FilterBy.ResourceData, isRegex: true);
+
+        NodeFilterResult result = NodeFilterMatcher.MatchesCount(ResourceId, "invoice-123", null, null, filter);
+
+        Assert.False(filter.PatternTimedOut);
+        Assert.True(result.Success);
     }
 
     #endregion

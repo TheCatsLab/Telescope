@@ -1,5 +1,6 @@
 using Cats.Telescope.VsExtension.Core;
 using Cats.Telescope.VsExtension.Core.Controls.AvalonEdit;
+using Cats.Telescope.VsExtension.Core.Enums;
 using Cats.Telescope.VsExtension.Core.Extensions;
 using Cats.Telescope.VsExtension.Core.Settings;
 using Cats.Telescope.VsExtension.Core.Utils;
@@ -8,6 +9,7 @@ using ICSharpCode.AvalonEdit.Document;
 using ICSharpCode.AvalonEdit.Rendering;
 using Microsoft.Xaml.Behaviors;
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -20,9 +22,16 @@ namespace Cats.Telescope.VsExtension.Views;
 /// <summary>
 /// Interaction logic for MainWindowControl.
 /// </summary>
-public partial class MainWindowControl : UserControl
+public partial class MainWindowControl : UserControl, IDisposable
 {
     private readonly DispatcherTimer _resizeTimer = new() { Interval = new TimeSpan(0, 0, 0, 0, TelescopeConstants.Window.ResizeTimerInterval), IsEnabled = false };
+
+    // collapses a burst of search keystrokes into one document scan
+    private readonly DispatcherTimer _matchScanTimer = new() { Interval = TimeSpan.FromMilliseconds(TelescopeConstants.Filter.MatchMarksDebounceMilliseconds) };
+
+    private bool _isDisposed;
+    private bool _hasLoaded;
+    private bool _loadingCancelledOnUnload;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="MainWindowControl"/> class.
@@ -55,14 +64,7 @@ public partial class MainWindowControl : UserControl
         this.InitializeComponent();
 
         // Ctrl+E focuses the search box, the standard tool window search shortcut
-        this.PreviewKeyDown += (sender, e) =>
-        {
-            if (e.Key == Key.E && Keyboard.Modifiers == ModifierKeys.Control)
-            {
-                TelescopeSearchControl.FocusInput();
-                e.Handled = true;
-            }
-        };
+        this.PreviewKeyDown += MainWindowControl_PreviewKeyDown;
 
         // enable the standard AvalonEdit find-in-document panel (Ctrl+F)
         ICSharpCode.AvalonEdit.Search.SearchPanel.Install(ConfigurationTextEditor);
@@ -71,31 +73,91 @@ public partial class MainWindowControl : UserControl
         _matchHighlightTransformer = new MatchHighlightTransformer();
         ConfigurationTextEditor.TextArea.TextView.LineTransformers.Add(_matchHighlightTransformer);
 
-        // keep the match marks strips and the hit highlighting in sync with the search state
-        ConfigurationTextEditor.TextChanged += (sender, e) => RefreshMatchMarks();
-        MatchMarksCanvas.SizeChanged += (sender, e) => RefreshMatchMarks();
-        TagMatchMarksCanvas.SizeChanged += (sender, e) => RefreshTagMatchMarks();
-        EnvMatchMarksCanvas.SizeChanged += (sender, e) => RefreshEnvMatchMarks();
+        // keep the match marks strips and the hit highlighting in sync with the search state;
+        // named handlers are required to detach them when the tool window is closed
+        ConfigurationTextEditor.TextChanged += ConfigurationTextEditor_TextChanged;
+        ConfigurationTextEditor.TextArea.DocumentChanged += ConfigurationTextEditorTextArea_DocumentChanged;
+        MatchMarksCanvas.SizeChanged += MatchMarksCanvas_SizeChanged;
+        TagMatchMarksCanvas.SizeChanged += TagMatchMarksCanvas_SizeChanged;
+        EnvMatchMarksCanvas.SizeChanged += EnvMatchMarksCanvas_SizeChanged;
         viewModel.PropertyChanged += ViewModel_PropertyChanged;
 
         viewModel.CopiedToClipboard += ViewModel_CopiedToClipboard;
         Loaded += MainWindowControl_Loaded;
+        Unloaded += MainWindowControl_Unloaded;
 
         ContentGridSplitter.DragCompleted += ContentGridSplitter_DragCompleted;
         SizeChanged += MainWindowControl_SizeChanged;
         _resizeTimer.Tick += ResizeTimer_Tick;
+        _matchScanTimer.Tick += MatchScanTimer_Tick;
 
         viewModel.FilterSettingsChanged += ViewModel_FilterSettingsChanged;
+        viewModel.ContentCacheRetentionChanged += ViewModel_ContentCacheRetentionChanged;
 
         // close the filter options popup on Esc
-        FilterOptionsPopup.KeyDown += (sender, e) =>
+        FilterOptionsPopup.KeyDown += FilterOptionsPopup_KeyDown;
+    }
+
+    /// <summary>
+    /// Detaches every handler and releases the view model. The tool window pane calls
+    /// Dispose on its Content, so the whole control graph becomes collectible on close.
+    /// </summary>
+    public void Dispose()
+    {
+        if (_isDisposed)
+            return;
+
+        _isDisposed = true;
+
+        _resizeTimer.Stop();
+        _matchScanTimer.Tick -= MatchScanTimer_Tick;
+        ClearSearchHighlights();
+
+        PreviewKeyDown -= MainWindowControl_PreviewKeyDown;
+        ConfigurationTextEditor.TextChanged -= ConfigurationTextEditor_TextChanged;
+        ConfigurationTextEditor.TextArea.DocumentChanged -= ConfigurationTextEditorTextArea_DocumentChanged;
+        MatchMarksCanvas.SizeChanged -= MatchMarksCanvas_SizeChanged;
+        TagMatchMarksCanvas.SizeChanged -= TagMatchMarksCanvas_SizeChanged;
+        EnvMatchMarksCanvas.SizeChanged -= EnvMatchMarksCanvas_SizeChanged;
+        ContentGridSplitter.DragCompleted -= ContentGridSplitter_DragCompleted;
+        SizeChanged -= MainWindowControl_SizeChanged;
+        _resizeTimer.Tick -= ResizeTimer_Tick;
+        _matchScanTimer.Stop();
+        FilterOptionsPopup.KeyDown -= FilterOptionsPopup_KeyDown;
+        Loaded -= MainWindowControl_Loaded;
+        Unloaded -= MainWindowControl_Unloaded;
+
+        if (DataContext is MainWindowViewModel viewModel)
         {
-            if (e.Key == Key.Escape)
-                ViewModel?.ToggleFilterOptionsVisibilityCommand.Execute(false);
-        };
+            viewModel.PropertyChanged -= ViewModel_PropertyChanged;
+            viewModel.CopiedToClipboard -= ViewModel_CopiedToClipboard;
+            viewModel.FilterSettingsChanged -= ViewModel_FilterSettingsChanged;
+            viewModel.ContentCacheRetentionChanged -= ViewModel_ContentCacheRetentionChanged;
+            viewModel.Dispose();
+        }
+
+        DataContext = null;
     }
 
     private MainWindowViewModel ViewModel => DataContext as MainWindowViewModel;
+
+    /// <summary>
+    /// An offset-based search hit; keeps only the small tooltip text instead of the
+    /// regex Match, which retains a full copy of the document text(a LOH entry)
+    /// </summary>
+    private readonly struct MarkSpan
+    {
+        public MarkSpan(int index, int length, string value)
+        {
+            Index = index;
+            Length = length;
+            Value = value;
+        }
+
+        public int Index { get; }
+        public int Length { get; }
+        public string Value { get; }
+    }
 
     /// <summary>
     /// Paints the yellow background behind the search hits of the configuration editor;
@@ -104,9 +166,9 @@ public partial class MainWindowControl : UserControl
     private sealed class MatchHighlightTransformer : DocumentColorizingTransformer
     {
         private Brush _brush;
-        private System.Text.RegularExpressions.MatchCollection _matches;
+        private System.Collections.Generic.IReadOnlyList<MarkSpan> _matches;
 
-        public void SetMatches(Brush brush, System.Text.RegularExpressions.MatchCollection matches)
+        public void SetMatches(Brush brush, System.Collections.Generic.IReadOnlyList<MarkSpan> matches)
         {
             _brush = brush;
             _matches = matches;
@@ -120,7 +182,7 @@ public partial class MainWindowControl : UserControl
             int lineStart = line.Offset;
             int lineEnd = line.EndOffset;
 
-            foreach (System.Text.RegularExpressions.Match match in _matches)
+            foreach (MarkSpan match in _matches)
             {
                 if (match.Index >= lineEnd || match.Index + match.Length <= lineStart)
                     continue;
@@ -135,8 +197,28 @@ public partial class MainWindowControl : UserControl
 
     private MatchHighlightTransformer _matchHighlightTransformer;
 
+    // cached search hits of the current query over the configuration document as offsets;
+    // the cache key is the document version, the pattern and the regex options, so a repeat
+    // refresh (a resize, a second pass of the same query) redraws from the spans and does not
+    // touch the text. A miss waits out the debounce and scans a snapshot off the UI thread.
+    private ICSharpCode.AvalonEdit.Document.ITextSourceVersion _marksDocumentVersion;
+    private string _marksPattern;
+    private System.Text.RegularExpressions.RegexOptions _marksRegexOptions;
+    private System.Collections.Generic.List<MarkSpan> _marksSpans;
+    private bool _marksCacheValid;
+
+    // the span list currently applied to the highlight transformer;
+    // when it is unchanged, the transformer state and the redraw are skipped
+    private System.Collections.Generic.IReadOnlyList<MarkSpan> _appliedHighlightSpans;
+
+    // bumped whenever a new scan is requested or the highlights are dropped, so a scan
+    // that finishes late cannot paint marks for a pattern the user has already replaced
+    private int _matchScanGeneration;
+    private bool _pendingMatchScanIncludesLists;
+
     /// <summary>
-    /// Refreshes the match marks strips when the search state or the selected node changes
+    /// Refreshes the match marks strips when the search state or the selected node changes.
+    /// The scan itself is debounced: each keystroke only restarts the timer.
     /// </summary>
     private void ViewModel_PropertyChanged(object sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
@@ -145,9 +227,7 @@ public partial class MainWindowControl : UserControl
             or nameof(MainWindowViewModel.UseRegex)
             or nameof(MainWindowViewModel.SelectedNode))
         {
-            RefreshMatchMarks();
-            RefreshTagMatchMarks();
-            RefreshEnvMatchMarks();
+            ScheduleSearchMatchRefresh();
         }
     }
 
@@ -166,47 +246,295 @@ public partial class MainWindowControl : UserControl
     /// <summary>
     /// Draws a small mark on the strip next to the scrollbar for every search hit in the document,
     /// and highlights the hits inside the editor;
-    /// clicking a mark scrolls the editor to the hit and selects it
+    /// clicking a mark scrolls the editor to the hit and selects it.
+    /// A cache hit redraws immediately. A miss is debounced and scanned off the UI thread.
     /// </summary>
     private void RefreshMatchMarks()
     {
-        MatchMarksCanvas.Children.Clear();
+        if (_isDisposed)
+            return;
 
         MainWindowViewModel viewModel = ViewModel;
         ICSharpCode.AvalonEdit.Document.TextDocument document = ConfigurationTextEditor?.Document;
 
         if (viewModel is null || document is null || string.IsNullOrEmpty(viewModel.SearchText))
         {
-            _matchHighlightTransformer?.SetMatches(null, null);
-            ConfigurationTextEditor?.TextArea.TextView.Redraw();
+            CancelPendingMatchScan();
+            InvalidateMarksCache();
+            ClearDocumentMatchVisuals();
+            viewModel?.SetMatchMarksPatternTimedOut(false);
             return;
         }
 
         string pattern = GetSearchPattern(viewModel, out System.Text.RegularExpressions.RegexOptions regexOptions);
 
-        System.Text.RegularExpressions.MatchCollection matches;
-
-        try
+        if (IsMarksCacheValid(document, pattern, regexOptions))
         {
-            matches = System.Text.RegularExpressions.Regex.Matches(document.Text, pattern, regexOptions);
-        }
-        catch (System.ArgumentException)
-        {
-            // a broken regex in the regex mode - nothing to mark
-            _matchHighlightTransformer?.SetMatches(null, null);
-            ConfigurationTextEditor.TextArea.TextView.Redraw();
+            ApplyDocumentMatches(document, _marksSpans);
             return;
         }
 
-        // the yellow background behind the hits inside the editor
-        _matchHighlightTransformer?.SetMatches((Brush)FindResource("HighlightBrush"), matches);
-        ConfigurationTextEditor.TextArea.TextView.Redraw();
+        ClearDocumentMatchVisuals();
+        ScheduleMatchScan(includeLists: false);
+    }
+
+    /// <summary>
+    /// Restarts the debounce for a search-box change and includes the tag and environment strips,
+    /// which follow the same query but are not part of the document cache
+    /// </summary>
+    private void ScheduleSearchMatchRefresh()
+    {
+        if (_isDisposed)
+            return;
+
+        MainWindowViewModel viewModel = ViewModel;
+
+        if (viewModel is null || string.IsNullOrEmpty(viewModel.SearchText))
+        {
+            CancelPendingMatchScan();
+            InvalidateMarksCache();
+            ClearDocumentMatchVisuals();
+            TagMatchMarksCanvas.Children.Clear();
+            EnvMatchMarksCanvas.Children.Clear();
+            viewModel?.SetMatchMarksPatternTimedOut(false);
+            return;
+        }
+
+        ICSharpCode.AvalonEdit.Document.TextDocument document = ConfigurationTextEditor?.Document;
+        string pattern = GetSearchPattern(viewModel, out System.Text.RegularExpressions.RegexOptions regexOptions);
+
+        if (document is null || !IsMarksCacheValid(document, pattern, regexOptions))
+            ClearDocumentMatchVisuals();
+
+        TagMatchMarksCanvas.Children.Clear();
+        EnvMatchMarksCanvas.Children.Clear();
+        ScheduleMatchScan(includeLists: true);
+    }
+
+    /// <summary>
+    /// Arms the debounce timer. <paramref name="includeLists"/> is sticky until the timer fires,
+    /// so a document-only request cannot drop a search refresh that is already waiting.
+    /// </summary>
+    private void ScheduleMatchScan(bool includeLists)
+    {
+        if (includeLists)
+            _pendingMatchScanIncludesLists = true;
+
+        _matchScanGeneration++;
+        _matchScanTimer.Stop();
+        _matchScanTimer.Start();
+    }
+
+    /// <summary>
+    /// Drops a scan that has not been applied yet. An in-flight scan notices the generation change and bails out.
+    /// </summary>
+    private void CancelPendingMatchScan()
+    {
+        _matchScanGeneration++;
+        _pendingMatchScanIncludesLists = false;
+        _matchScanTimer.Stop();
+    }
+
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "VSTHRD100:Avoid async void methods", Justification = "Async event handler")]
+    private async void MatchScanTimer_Tick(object sender, EventArgs e)
+    {
+        _matchScanTimer.Stop();
+
+        try
+        {
+            await RunScheduledMatchScanAsync();
+        }
+        catch (Exception ex)
+        {
+            ex.LogAsync().Forget();
+        }
+    }
+
+    /// <summary>
+    /// Scans the current document (and, for a search refresh, the lists) and applies the marks
+    /// only when the pattern and the document version are still the ones that were scanned
+    /// </summary>
+    private async Task RunScheduledMatchScanAsync()
+    {
+        if (_isDisposed)
+            return;
+
+        int generation = _matchScanGeneration;
+        bool includeLists = _pendingMatchScanIncludesLists;
+        _pendingMatchScanIncludesLists = false;
+
+        MainWindowViewModel viewModel = ViewModel;
+        ICSharpCode.AvalonEdit.Document.TextDocument document = ConfigurationTextEditor?.Document;
+
+        if (viewModel is null || document is null || string.IsNullOrEmpty(viewModel.SearchText))
+        {
+            InvalidateMarksCache();
+            ClearDocumentMatchVisuals();
+            viewModel?.SetMatchMarksPatternTimedOut(false);
+            return;
+        }
+
+        string pattern = GetSearchPattern(viewModel, out System.Text.RegularExpressions.RegexOptions regexOptions);
+
+        if (IsMarksCacheValid(document, pattern, regexOptions))
+        {
+            ApplyDocumentMatches(document, _marksSpans);
+
+            // a document-only refresh that is already cached must not clear a timeout
+            // reported by the list strips, which this pass is not recomputing
+            if (!includeLists || generation != _matchScanGeneration)
+                return;
+
+            bool cachedListTimedOut = await RefreshTagMatchMarksAsync(() => generation == _matchScanGeneration && !_isDisposed);
+            cachedListTimedOut |= await RefreshEnvMatchMarksAsync(() => generation == _matchScanGeneration && !_isDisposed);
+
+            if (generation == _matchScanGeneration)
+                ViewModel?.SetMatchMarksPatternTimedOut(cachedListTimedOut);
+
+            return;
+        }
+
+        // read the version first: CreateSnapshot is the one thread-safe call, and an edit that
+        // lands between the two reads makes the version check below reject the scan.
+        // the snapshot is immutable, so its text can be scanned off the UI thread
+        ICSharpCode.AvalonEdit.Document.ITextSourceVersion version = document.Version;
+        ICSharpCode.AvalonEdit.Document.ITextSource snapshot = document.CreateSnapshot();
+
+        MatchScanResult result = await Task.Run(() => ScanMatches(snapshot.Text, pattern, regexOptions));
+
+        if (_isDisposed || generation != _matchScanGeneration)
+            return;
+
+        viewModel = ViewModel;
+        document = ConfigurationTextEditor?.Document;
+
+        if (viewModel is null || document is null || string.IsNullOrEmpty(viewModel.SearchText))
+        {
+            InvalidateMarksCache();
+            ClearDocumentMatchVisuals();
+            return;
+        }
+
+        string currentPattern = GetSearchPattern(viewModel, out System.Text.RegularExpressions.RegexOptions currentOptions);
+
+        // the user kept typing, or the editor swapped in another node's document
+        if (!string.Equals(currentPattern, pattern, StringComparison.Ordinal)
+            || currentOptions != regexOptions
+            || !ReferenceEquals(document.Version, version))
+            return;
+
+        bool listTimedOut = false;
+
+        if (result.TimedOut || result.Invalid)
+        {
+            InvalidateMarksCache();
+            ClearDocumentMatchVisuals();
+            listTimedOut = result.TimedOut;
+        }
+        else
+        {
+            _marksSpans = result.Spans;
+            _marksPattern = pattern;
+            _marksRegexOptions = regexOptions;
+            _marksDocumentVersion = version;
+            _marksCacheValid = true;
+            ApplyDocumentMatches(document, result.Spans);
+        }
+
+        if (includeLists && generation == _matchScanGeneration)
+        {
+            listTimedOut |= await RefreshTagMatchMarksAsync(() => generation == _matchScanGeneration && !_isDisposed);
+            listTimedOut |= await RefreshEnvMatchMarksAsync(() => generation == _matchScanGeneration && !_isDisposed);
+        }
+
+        if (generation == _matchScanGeneration)
+            ViewModel?.SetMatchMarksPatternTimedOut(listTimedOut);
+    }
+
+    /// <summary>
+    /// True when <paramref name="document"/>, <paramref name="pattern"/> and <paramref name="regexOptions"/>
+    /// are still the inputs the cached spans were computed from
+    /// </summary>
+    private bool IsMarksCacheValid(ICSharpCode.AvalonEdit.Document.TextDocument document, string pattern, System.Text.RegularExpressions.RegexOptions regexOptions)
+    {
+        // the document version instance changes on every edit, so reference equality
+        // means "no edits since the cached hits were calculated"
+        return _marksCacheValid
+            && _marksPattern == pattern
+            && _marksRegexOptions == regexOptions
+            && document.Version is not null
+            && ReferenceEquals(document.Version, _marksDocumentVersion);
+    }
+
+    /// <summary>
+    /// Outcome of a background match. <see cref="Spans"/> is null when the pattern is broken or timed out.
+    /// </summary>
+    private readonly struct MatchScanResult
+    {
+        public MatchScanResult(System.Collections.Generic.List<MarkSpan> spans, bool invalid, bool timedOut)
+        {
+            Spans = spans;
+            Invalid = invalid;
+            TimedOut = timedOut;
+        }
+
+        public System.Collections.Generic.List<MarkSpan> Spans { get; }
+        public bool Invalid { get; }
+        public bool TimedOut { get; }
+    }
+
+    /// <summary>
+    /// Scans <paramref name="text"/> off the UI thread. The match collection stays inside this method;
+    /// only the small spans are returned.
+    /// </summary>
+    private static MatchScanResult ScanMatches(string text, string pattern, System.Text.RegularExpressions.RegexOptions regexOptions)
+    {
+        try
+        {
+            System.Collections.Generic.List<MarkSpan> spans = new();
+
+            foreach (System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(text, pattern, regexOptions, TelescopeConstants.Filter.MatchTimeout))
+                spans.Add(new MarkSpan(match.Index, match.Length, match.Value));
+
+            return new MatchScanResult(spans, invalid: false, timedOut: false);
+        }
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+        {
+            return new MatchScanResult(null, invalid: false, timedOut: true);
+        }
+        catch (System.ArgumentException)
+        {
+            return new MatchScanResult(null, invalid: true, timedOut: false);
+        }
+    }
+
+    /// <summary>
+    /// Paints the cached hits into the editor and onto the scrollbar strip
+    /// </summary>
+    private void ApplyDocumentMatches(ICSharpCode.AvalonEdit.Document.TextDocument document, System.Collections.Generic.IReadOnlyList<MarkSpan> matches)
+    {
+        MatchMarksCanvas.Children.Clear();
+
+        if (matches is null)
+        {
+            ClearDocumentMatchVisuals();
+            return;
+        }
+
+        // the yellow background behind the hits inside the editor;
+        // redraw only when the highlighter state actually changed
+        if (!ReferenceEquals(_appliedHighlightSpans, matches))
+        {
+            _appliedHighlightSpans = matches;
+            _matchHighlightTransformer?.SetMatches((Brush)FindResource("HighlightBrush"), matches);
+            ConfigurationTextEditor.TextArea.TextView.Redraw();
+        }
 
         double usableHeight = Math.Max(1, MatchMarksCanvas.ActualHeight - 3);
         int totalLines = Math.Max(1, document.LineCount);
         Brush markBrush = (Brush)FindResource("HighlightBrush");
 
-        foreach (System.Text.RegularExpressions.Match match in matches)
+        foreach (MarkSpan match in matches)
         {
             int lineNumber = document.GetLineByOffset(match.Index).LineNumber;
 
@@ -232,11 +560,33 @@ public partial class MainWindowControl : UserControl
     }
 
     /// <summary>
+    /// Removes the editor highlights and the scrollbar marks without touching the cache
+    /// </summary>
+    private void ClearDocumentMatchVisuals()
+    {
+        _appliedHighlightSpans = null;
+        _matchHighlightTransformer?.SetMatches(null, null);
+        ConfigurationTextEditor?.TextArea.TextView.Redraw();
+        MatchMarksCanvas.Children.Clear();
+    }
+
+    /// <summary>
+    /// Drops the cached document hits
+    /// </summary>
+    private void InvalidateMarksCache()
+    {
+        _marksCacheValid = false;
+        _marksSpans = null;
+        _marksDocumentVersion = null;
+        _marksPattern = null;
+    }
+
+    /// <summary>
     /// Scrolls the editor to the hit behind the clicked mark and selects it
     /// </summary>
     private void MatchMark_Click(object sender, MouseButtonEventArgs e)
     {
-        if ((sender as FrameworkElement)?.Tag is System.Text.RegularExpressions.Match match)
+        if ((sender as FrameworkElement)?.Tag is MarkSpan match)
         {
             ConfigurationTextEditor.Select(match.Index, match.Length);
             ICSharpCode.AvalonEdit.Document.TextLocation location = ConfigurationTextEditor.Document.GetLocation(match.Index);
@@ -246,33 +596,37 @@ public partial class MainWindowControl : UserControl
     }
 
     /// <summary>
-    /// Refreshes the match marks strip of the Tags list
+    /// Refreshes the match marks strip of the Tags list.
+    /// Returns true when the pattern exceeded its match timeout.
+    /// <paramref name="stillCurrent"/> is checked after the off-thread scan so a stale pass does not paint.
     /// </summary>
-    private void RefreshTagMatchMarks()
+    private Task<bool> RefreshTagMatchMarksAsync(Func<bool> stillCurrent = null)
     {
-        RefreshListMatchMarks(TagMatchMarksCanvas, TagsListView, ViewModel?.SelectedNode?.Tags);
+        return RefreshListMatchMarksAsync(TagMatchMarksCanvas, TagsListView, ViewModel?.SelectedNode?.Tags, stillCurrent);
     }
 
     /// <summary>
-    /// Refreshes the match marks strip of the Environment Variables list
+    /// Refreshes the match marks strip of the Environment Variables list.
+    /// Returns true when the pattern exceeded its match timeout.
     /// </summary>
-    private void RefreshEnvMatchMarks()
+    private Task<bool> RefreshEnvMatchMarksAsync(Func<bool> stillCurrent = null)
     {
-        RefreshListMatchMarks(EnvMatchMarksCanvas, EnvVarsListView, ViewModel?.SelectedNode?.EnvironmentVariables);
+        return RefreshListMatchMarksAsync(EnvMatchMarksCanvas, EnvVarsListView, ViewModel?.SelectedNode?.EnvironmentVariables, stillCurrent);
     }
 
     /// <summary>
     /// Draws the match marks for a key/value list(Tags or Environment variables);
-    /// the marks are positioned by the item index, clicking a mark scrolls the list to the matching item
+    /// the marks are positioned by the item index, clicking a mark scrolls the list to the matching item.
+    /// The regex runs off the UI thread. Returns true when the pattern exceeded its match timeout.
     /// </summary>
-    private void RefreshListMatchMarks(Canvas canvas, System.Windows.Controls.ListBox list, System.Collections.Generic.IEnumerable<System.Collections.Generic.KeyValuePair<string, string>> items)
+    private async Task<bool> RefreshListMatchMarksAsync(Canvas canvas, System.Windows.Controls.ListBox list, System.Collections.Generic.IEnumerable<System.Collections.Generic.KeyValuePair<string, string>> items, Func<bool> stillCurrent)
     {
         canvas.Children.Clear();
 
         MainWindowViewModel viewModel = ViewModel;
 
         if (viewModel is null || items is null || string.IsNullOrEmpty(viewModel.SearchText))
-            return;
+            return false;
 
         string pattern = GetSearchPattern(viewModel, out System.Text.RegularExpressions.RegexOptions regexOptions);
 
@@ -301,22 +655,34 @@ public partial class MainWindowControl : UserControl
             itemIndex++;
         }
 
-        System.Text.RegularExpressions.MatchCollection matches;
+        string haystack = text.ToString();
+        MatchScanResult result = await Task.Run(() => ScanMatches(haystack, pattern, regexOptions));
 
-        try
+        if (stillCurrent != null && !stillCurrent())
+            return false;
+
+        if (_isDisposed || ViewModel is null || string.IsNullOrEmpty(ViewModel.SearchText))
+            return false;
+
+        string currentPattern = GetSearchPattern(ViewModel, out System.Text.RegularExpressions.RegexOptions currentOptions);
+
+        if (!string.Equals(currentPattern, pattern, StringComparison.Ordinal) || currentOptions != regexOptions)
+            return false;
+
+        if (result.TimedOut)
         {
-            matches = System.Text.RegularExpressions.Regex.Matches(text.ToString(), pattern, regexOptions);
+            ViewModel.SetMatchMarksPatternTimedOut(true);
+            return true;
         }
-        catch (System.ArgumentException)
-        {
-            return;
-        }
+
+        if (result.Invalid || result.Spans is null)
+            return false;
 
         double usableHeight = Math.Max(1, canvas.ActualHeight - 3);
         int totalItems = Math.Max(1, ranges.Count);
         Brush markBrush = (Brush)FindResource("HighlightBrush");
 
-        foreach (System.Text.RegularExpressions.Match match in matches)
+        foreach (MarkSpan match in result.Spans)
         {
             int ownerIndex = 0;
 
@@ -343,19 +709,120 @@ public partial class MainWindowControl : UserControl
             Canvas.SetLeft(mark, 0);
 
             int capturedIndex = ownerIndex;
-            mark.MouseLeftButtonDown += (sender, args) => list.ScrollIntoView(list.Items[capturedIndex]);
+            mark.MouseLeftButtonDown += (sender, args) =>
+            {
+                if (capturedIndex >= 0 && capturedIndex < list.Items.Count)
+                    list.ScrollIntoView(list.Items[capturedIndex]);
+            };
 
             canvas.Children.Add(mark);
         }
+
+        return false;
     }
 
     #region Event handlers
 
+    private void MainWindowControl_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.E && Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            TelescopeSearchControl.FocusInput();
+            e.Handled = true;
+        }
+    }
+
+    private void ConfigurationTextEditor_TextChanged(object sender, EventArgs e) => RefreshMatchMarks();
+
+    /// <summary>
+    /// Recalculates the marks when the editor document is replaced: the document binding
+    /// swaps in the full JSON when the selected node's data materializes, and AvalonEdit
+    /// does not raise TextChanged on a document swap - without this the marks and the
+    /// highlighter stay computed against the pre-materialization document
+    /// </summary>
+    private void ConfigurationTextEditorTextArea_DocumentChanged(object sender, EventArgs e) => RefreshMatchMarks();
+
+    private void MatchMarksCanvas_SizeChanged(object sender, SizeChangedEventArgs e) => RefreshMatchMarks();
+
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "VSTHRD100:Avoid async void methods", Justification = "Async event handler")]
+    private async void TagMatchMarksCanvas_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        try
+        {
+            await RefreshTagMatchMarksAsync(() => !_isDisposed);
+        }
+        catch (Exception ex)
+        {
+            ex.LogAsync().Forget();
+        }
+    }
+
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "VSTHRD100:Avoid async void methods", Justification = "Async event handler")]
+    private async void EnvMatchMarksCanvas_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        try
+        {
+            await RefreshEnvMatchMarksAsync(() => !_isDisposed);
+        }
+        catch (Exception ex)
+        {
+            ex.LogAsync().Forget();
+        }
+    }
+
+    private void FilterOptionsPopup_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+            ViewModel?.ToggleFilterOptionsVisibilityCommand.Execute(false);
+    }
+
+    /// <summary>
+    /// Stops the work that would keep the control alive while it is detached from the
+    /// window: the tool window is hidden/re-docked on every auto-hide toggle, so this
+    /// runs much more often than Dispose
+    /// </summary>
+    private void MainWindowControl_Unloaded(object sender, RoutedEventArgs e)
+    {
+        // a running DispatcherTimer is rooted by the dispatcher and holds this control
+        // through its Tick handler - stop it on unload so the control does not stay
+        // alive until the next tick when the tool window is closed during a resize
+        _resizeTimer.Stop();
+        _matchScanTimer.Stop();
+
+        // in-flight loadings keep the tree and the Azure SDK resources alive through
+        // their async continuations; they are restarted on the next Loaded if needed
+        if (ViewModel?.IsBusy == true)
+        {
+            _loadingCancelledOnUnload = true;
+            ViewModel.CancelLoading();
+        }
+
+        ClearSearchHighlights();
+    }
+
     private void MainWindowControl_SizeChanged(object sender, SizeChangedEventArgs e)
     {
+        if (_isDisposed)
+            return;
+
         _resizeTimer.IsEnabled = true;
         _resizeTimer.Stop();
         _resizeTimer.Start();
+    }
+
+    /// <summary>
+    /// Drops the cached search matches and the highlights; the match collection keeps
+    /// a copy of the whole document text alive, which can be a large object heap entry
+    /// </summary>
+    private void ClearSearchHighlights()
+    {
+        CancelPendingMatchScan();
+        InvalidateMarksCache();
+        _appliedHighlightSpans = null;
+        _matchHighlightTransformer?.SetMatches(null, null);
+        MatchMarksCanvas.Children.Clear();
+        TagMatchMarksCanvas.Children.Clear();
+        EnvMatchMarksCanvas.Children.Clear();
     }
 
     private void ViewModel_FilterSettingsChanged(object sender, ActiveFilterOptions e)
@@ -364,6 +831,19 @@ public partial class MainWindowControl : UserControl
         {
             FilterSettings filterSettings = new(e);
             UserSettingsService.Instance.SetSetting(filterSettings);
+        }
+        catch (Exception ex)
+        {
+            ex.LogAsync().Forget();
+        }
+    }
+
+    private void ViewModel_ContentCacheRetentionChanged(object sender, ContentCacheRetention e)
+    {
+        try
+        {
+            ContentCacheRetentionSetting setting = new(e);
+            UserSettingsService.Instance.SetSetting(setting);
         }
         catch (Exception ex)
         {
@@ -414,14 +894,38 @@ public partial class MainWindowControl : UserControl
 
         await Task.Delay(TelescopeConstants.Clipboard.PopupDefaultDisplayTime);
 
+        if (_isDisposed)
+            return;
+
         ClipboardPopup.IsOpen = false;
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "VSTHRD100:Avoid async void methods", Justification = "Async event handler")]
     private async void MainWindowControl_Loaded(object sender, RoutedEventArgs e)
     {
+        if (_isDisposed)
+            return;
+
+        if (_hasLoaded)
+        {
+            // Loaded fires again when the tool window is shown after auto-hide or a
+            // re-dock; do not reload the whole tree unless the previous load was
+            // cancelled on unload and left it empty
+            if (_loadingCancelledOnUnload && ViewModel?.ResourceNodes.Count == 0)
+            {
+                _loadingCancelledOnUnload = false;
+                await ViewModel.OnLoadedAsync(null);
+            }
+
+            return;
+        }
+
+        _hasLoaded = true;
+        _loadingCancelledOnUnload = false;
+
         await ApplyUISettingAsync();
         ApplyFilterSettings();
+        ApplyContentCacheRetentionSetting();
         LoadHighlighting();
 
         if (ViewModel != null)
@@ -446,6 +950,23 @@ public partial class MainWindowControl : UserControl
                 ViewModel.SelectedFilterOptions = filterSettings.OriginalValue.FilterByOptions;
                 ViewModel.IsCaseSensitive = filterSettings.OriginalValue.IsCaseSensitive;
             }
+        }
+        catch (Exception ex)
+        {
+            ex.LogAsync().Forget();
+        }
+    }
+
+    /// <summary>
+    /// Applies the user setting of the content cache retention
+    /// </summary>
+    private void ApplyContentCacheRetentionSetting()
+    {
+        try
+        {
+            ContentCacheRetentionSetting setting = UserSettingsService.Instance.GetSetting<ContentCacheRetentionSetting>();
+            if (setting is not null)
+                ViewModel.SelectedContentCacheRetention = setting.OriginalValue;
         }
         catch (Exception ex)
         {
@@ -480,6 +1001,9 @@ public partial class MainWindowControl : UserControl
     /// </summary>
     private async Task ApplyUISettingAsync()
     {
+        if (_isDisposed)
+            return;
+
         try
         {
             // set the grid splitter position
@@ -495,7 +1019,8 @@ public partial class MainWindowControl : UserControl
 
                 await ViewModel.ToolWindowPane.SetThisWindowSizeAsync((int)windowSizeSettings.OriginalValue.Width, (int)windowSizeSettings.OriginalValue.Height);
 
-                SizeChanged += MainWindowControl_SizeChanged;
+                if (!_isDisposed)
+                    SizeChanged += MainWindowControl_SizeChanged;
             }
         }
         catch (Exception ex)

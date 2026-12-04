@@ -35,6 +35,13 @@ export class NodeFilter {
      */
     private cachedEffectiveSearchText: string | null | undefined;
 
+    /**
+     * Set when a match of this pattern exceeds the regex worker budget.
+     * Later nodes in the same pass skip the pattern, and the UI says it is too complex.
+     * Port of NodeFilter.PatternTimedOut.
+     */
+    private patternTimedOutFlag = false;
+
     constructor(init?: Partial<Pick<NodeFilter, "searchText" | "filterByOptions" | "ignoreCase" | "isRegex">>) {
         this.searchText = init?.searchText;
         this.filterByOptions = init?.filterByOptions ?? 0;
@@ -53,6 +60,16 @@ export class NodeFilter {
         }
 
         return this.cachedEffectiveSearchText;
+    }
+
+    /** True after a user regex exceeded its match timeout. Port of PatternTimedOut. */
+    public get patternTimedOut(): boolean {
+        return this.patternTimedOutFlag;
+    }
+
+    /** Records that the current pattern exceeded its match timeout. */
+    public markPatternTimedOut(): void {
+        this.patternTimedOutFlag = true;
     }
 
     private static computeEffectiveSearchText(searchText: string | null | undefined, isRegex: boolean): string | null | undefined {

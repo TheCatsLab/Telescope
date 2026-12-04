@@ -2,6 +2,9 @@ import * as vscode from "vscode";
 
 import { TelescopeService, type AppResourceInfo, type SubscriptionInfo, type TenantInfo } from "../azure/telescopeService";
 import { isAuthenticated } from "../azure/auth";
+import { filterByLabels } from "../filtering/filterBy";
+import type { NodeFilter } from "../filtering/nodeFilter";
+import { NodeFilterMatcher } from "../filtering/nodeFilterMatcher";
 import { ResourceNode, ResourceNodeType } from "../models/resourceNode";
 
 /**
@@ -15,10 +18,41 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
 
     private roots: ResourceNode[] | undefined;
 
+    /** Bumped by a full refresh so an in-flight root load cannot republish stale tenants */
+    private rootsGeneration = 0;
+
+    /**
+     * One subscriptions list per loading session. Expanding each tenant used to
+     * list every subscription again. Cleared on Refresh (and therefore on sign-in,
+     * which refreshes) and when the list request fails.
+     */
+    private subscriptionsTask: Promise<SubscriptionInfo[]> | undefined;
+
+    // the tree filter driven by the search: non-matching nodes hide,
+    // the matching ones wear match-count badges, like the VS tool window
+    private activeTreeFilter: NodeFilter | undefined;
+    private activeFilterKey: string | undefined;
+
+    // the per-filter verdicts keep the regex from re-running over the big configs on every render
+    private verdictCache = new WeakMap<ResourceNode, boolean>();
+
+    // the containers this filter has already auto-expanded via reveal
+    private expandedByFilter = new WeakSet<ResourceNode>();
+
+    private treeView: vscode.TreeView<ResourceNode> | undefined;
+
     constructor(
         private readonly service: TelescopeService,
         private readonly extensionUri: vscode.Uri,
     ) {}
+
+    /**
+     * Required by treeView.reveal (it walks the ancestor chain to expand it);
+     * the search auto-expansion of the matching groups depends on it
+     */
+    public getParent(element: ResourceNode): vscode.ProviderResult<ResourceNode> {
+        return element.parent;
+    }
 
     public getTreeItem(element: ResourceNode): vscode.TreeItem {
         const item = new vscode.TreeItem(element.label, this.collapsibleStateOf(element));
@@ -31,6 +65,16 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
             item.description = element.id;
         } else if (element.type === ResourceNodeType.Subscription) {
             item.description = element.id;
+        }
+
+        // the match-count badges of the active tree filter, like the counters on the VS tree nodes
+        if (this.activeTreeFilter) {
+            if (this.isResourceLeaf(element) && element.filterMatches && element.filterMatches.length > 0) {
+                const badges = element.filterMatches.map((match) => `${filterByLabels[match.by]} ×${match.count}`).join("  ·  ");
+                item.description = item.description ? `${item.description}  ·  ${badges}` : badges;
+            } else if (this.isContainerNode(element) && element.visibleMatchCount) {
+                item.description = `${item.description ? `${item.description}  ·  ` : ""}${element.visibleMatchCount} matches`;
+            }
         }
 
         if (this.isResourceLeaf(element)) {
@@ -61,40 +105,44 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
     }
 
     public async getChildren(element?: ResourceNode): Promise<ResourceNode[]> {
+        const generation = element ? element.loadGeneration : this.rootsGeneration;
+
         try {
             if (!element) {
-                return this.getRoots();
+                const roots = await this.getRoots(generation);
+                if (generation !== this.rootsGeneration) {
+                    return this.roots ?? [];
+                }
+                return this.filterNodes(roots);
             }
 
             if (element.children !== undefined) {
                 return element.children;
             }
 
-            switch (element.type) {
-                case ResourceNodeType.Tenant:
-                    element.children = await this.loadSubscriptions(element);
-                    break;
-                case ResourceNodeType.Subscription:
-                    element.children = await this.loadResourceGroups(element);
-                    break;
-                case ResourceNodeType.ResourceGroup:
-                    element.children = await this.loadApps(element);
-                    break;
-                default:
-                    // resource leaves have no children in the MVP (slots come next)
-                    element.children = [];
-                    break;
+            const children = await this.loadChildren(element);
+            // refresh() bumped the generation while Azure was in flight: keep whatever
+            // the newer load has published (or leave the node unloaded)
+            if (element.loadGeneration !== generation) {
+                return element.children ?? [];
             }
 
+            element.children = children;
             element.loadFailed = false;
-            return element.children;
+            return this.filterNodes(element.children);
         } catch (error) {
             if (error instanceof Error && error.name === "AbortError") {
-                // the loading has been cancelled by the user
-                if (element) {
-                    element.children = [];
-                }
-                return element?.children ?? [];
+                // cancelled loads stay "not loaded" so the next expand tries again.
+                // Caching [] here made the node look empty until a manual Refresh.
+                return [];
+            }
+
+            if (element && element.loadGeneration !== generation) {
+                return element.children ?? [];
+            }
+
+            if (!element && generation !== this.rootsGeneration) {
+                return this.roots ?? [];
             }
 
             // replace the loading placeholder with a retryable error node
@@ -113,13 +161,188 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
     /** Reloads the whole tree or a single node's children */
     public refresh(node?: ResourceNode): void {
         if (!node) {
+            this.rootsGeneration++;
             this.roots = undefined;
+            this.subscriptionsTask = undefined;
         } else {
+            node.loadGeneration++;
             node.children = undefined;
             node.loadFailed = false;
         }
 
         this._onDidChangeTreeData.fire(node);
+    }
+
+    /** The view is required for the programmatic expansion of the matching groups */
+    public attachTreeView(view: vscode.TreeView<ResourceNode>): void {
+        this.treeView = view;
+    }
+
+    /** The filter the search has applied to the tree; the details pane uses it for highlighting */
+    public get activeFilter(): NodeFilter | undefined {
+        return this.activeTreeFilter;
+    }
+
+    /**
+     * Applies the search filter to the tree: the non-matching nodes hide and the
+     * matching ones show match-count badges, like the filtered tree of the VS
+     * tool window. An undefined filter shows everything again.
+     */
+    public applyTreeFilter(filter: NodeFilter | undefined): void {
+        const key = filter
+            ? `${filter.searchText}|${filter.filterByOptions}|${filter.ignoreCase ? "i" : ""}|${filter.isRegex ? "re" : ""}`
+            : undefined;
+
+        if (key === this.activeFilterKey) {
+            return; // the same filter is already applied
+        }
+
+        this.activeTreeFilter = filter;
+        this.activeFilterKey = key;
+        this.verdictCache = new WeakMap();
+        this.expandedByFilter = new WeakSet();
+
+        if (this.roots && filter) {
+            // precompute the verdicts and badges of the whole loaded tree upfront,
+            // so the render passes below reuse them instead of re-running the regex
+            this.filterNodes(this.roots);
+        }
+
+        this._onDidChangeTreeData.fire(undefined);
+
+        if (filter) {
+            this.expandFilteredMatches();
+        }
+    }
+
+    /**
+     * Expands the groups that contain matches: collapsibleState alone does not
+     * open already-rendered nodes (the tree keeps their state), so the expansion
+     * goes through reveal, which also opens the whole ancestor chain.
+     */
+    public expandFilteredMatches(): void {
+        const view = this.treeView;
+        if (!view || !this.activeTreeFilter || !this.roots) {
+            return;
+        }
+
+        const targets: ResourceNode[] = [];
+
+        const walk = (nodes: ResourceNode[]) => {
+            for (const node of nodes) {
+                if (this.verdictCache.get(node) !== true) {
+                    continue;
+                }
+
+                if (this.isContainerNode(node)) {
+                    // only the deepest containers are revealed - reveal expands the
+                    // whole ancestor chain, so tenant/subscription rows are redundant
+                    if (node.type === ResourceNodeType.ResourceGroup
+                        && (node.visibleMatchCount ?? 0) > 0
+                        && !this.expandedByFilter.has(node)) {
+                        targets.push(node);
+                    }
+                    if (node.children) {
+                        walk(node.children);
+                    }
+                } else if (node.children?.some((slot) => (slot.filterMatches?.length ?? 0) > 0)
+                    && !this.expandedByFilter.has(node)) {
+                    // an app whose match lives in a loaded slot expands too
+                    targets.push(node);
+                }
+            }
+        };
+
+        walk(this.filterNodes(this.roots));
+
+        if (targets.length === 0) {
+            return;
+        }
+
+        // reveal in reverse document order, so the view ends up at the topmost match
+        console.log(`[Telescope] expanding ${targets.length} matching group(s)`);
+        void (async () => {
+            for (const target of [...targets].reverse()) {
+                this.expandedByFilter.add(target);
+                try {
+                    await view.reveal(target, { expand: true, select: false, focus: false });
+                } catch (error) {
+                    // the node vanished under a concurrently changed filter - just skip it
+                    console.warn(`[Telescope] reveal of "${target.label}" failed`, error);
+                }
+            }
+        })();
+    }
+
+    /** Filters the loaded children by the active tree filter */
+    private filterNodes(nodes: ResourceNode[]): ResourceNode[] {
+        if (!this.activeTreeFilter) {
+            return nodes;
+        }
+
+        return nodes.filter((node) => this.passesTreeFilter(node));
+    }
+
+    private passesTreeFilter(node: ResourceNode): boolean {
+        const cached = this.verdictCache.get(node);
+        if (cached !== undefined) {
+            return cached;
+        }
+
+        const verdict = this.computeTreeFilterVerdict(node);
+        this.verdictCache.set(node, verdict);
+        return verdict;
+    }
+
+    private computeTreeFilterVerdict(node: ResourceNode): boolean {
+        // resources and slots match by their own content
+        if (this.isResourceLeaf(node)) {
+            const own = NodeFilterMatcher.matchesCount(node.id, node.data, node.tags, node.environmentVariables, this.activeTreeFilter!);
+            node.filterMatches = own.matches;
+
+            if (own.success) {
+                return true;
+            }
+
+            // an app also passes through a matching loaded slot (slots load on expand, like in VS)
+            if (node.children === undefined) {
+                return false;
+            }
+
+            const matchingSlots = node.children.filter((child) => this.passesTreeFilter(child));
+
+            if (matchingSlots.length > 0) {
+                node.filterMatches = matchingSlots.flatMap((slot) => slot.filterMatches ?? []);
+                return true;
+            }
+
+            return false;
+        }
+
+        // containers stay visible while their children are not loaded yet;
+        // after the load they vanish when nothing inside matches
+        if (node.children === undefined) {
+            return true;
+        }
+
+        const visibleChildren = node.children.filter((child) => this.passesTreeFilter(child));
+        node.visibleMatchCount = this.countVisibleMatches(visibleChildren);
+        return visibleChildren.length > 0;
+    }
+
+    private countVisibleMatches(visibleChildren: ResourceNode[]): number {
+        return visibleChildren.reduce((total, child) => {
+            if (this.isResourceLeaf(child)) {
+                return total + 1;
+            }
+            return total + (child.visibleMatchCount ?? 0);
+        }, 0);
+    }
+
+    private isContainerNode(node: ResourceNode): boolean {
+        return node.type === ResourceNodeType.Tenant
+            || node.type === ResourceNodeType.Subscription
+            || node.type === ResourceNodeType.ResourceGroup;
     }
 
     /**
@@ -135,7 +358,25 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
         }
     }
 
-    private async getRoots(): Promise<ResourceNode[]> {
+    private async loadChildren(element: ResourceNode): Promise<ResourceNode[]> {
+        switch (element.type) {
+            case ResourceNodeType.Tenant:
+                return this.loadSubscriptions(element);
+            case ResourceNodeType.Subscription:
+                return this.loadResourceGroups(element);
+            case ResourceNodeType.ResourceGroup:
+                return this.loadApps(element);
+            case ResourceNodeType.Function:
+            case ResourceNodeType.WebService:
+                // the deployment slots are loaded lazily, on the first expand of the app node
+                return this.loadSlots(element);
+            default:
+                // Logic Apps have no slots; slot leaves have no children
+                return [];
+        }
+    }
+
+    private async getRoots(generation: number): Promise<ResourceNode[]> {
         if (this.roots !== undefined) {
             return this.roots;
         }
@@ -145,6 +386,10 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
         }
 
         const tenants: TenantInfo[] = await this.service.getTenantsAsync();
+
+        if (generation !== this.rootsGeneration) {
+            return this.roots ?? [];
+        }
 
         this.roots = tenants.map((tenant) => {
             return new ResourceNode(tenant.tenantId, ResourceNodeType.Tenant, tenant.displayName ?? tenant.tenantId);
@@ -157,8 +402,25 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
         return this.roots;
     }
 
+    private subscriptionsOnce(): Promise<SubscriptionInfo[]> {
+        if (!this.subscriptionsTask) {
+            const task = this.service.getSubscriptionsAsync().then(
+                (subscriptions) => subscriptions,
+                (error: unknown) => {
+                    if (this.subscriptionsTask === task) {
+                        this.subscriptionsTask = undefined;
+                    }
+                    throw error;
+                },
+            );
+            this.subscriptionsTask = task;
+        }
+
+        return this.subscriptionsTask;
+    }
+
     private async loadSubscriptions(tenant: ResourceNode): Promise<ResourceNode[]> {
-        const subscriptions = await this.service.getSubscriptionsAsync();
+        const subscriptions = await this.subscriptionsOnce();
 
         return subscriptions
             .filter((subscription) => subscription.tenantId === tenant.id)
@@ -218,12 +480,39 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
         return nodes;
     }
 
+    private async loadSlots(app: ResourceNode): Promise<ResourceNode[]> {
+        const group = app.parent!;
+        const subscription = group.parent!;
+        const subscriptionInfo: SubscriptionInfo = {
+            subscriptionId: subscription.id,
+            displayName: subscription.label,
+            tenantId: subscription.tenantId ?? "",
+        };
+
+        const slots = await this.service.getSlotsAsync(subscriptionInfo, group.id, app.id);
+
+        return slots.map((slot) => {
+            const node = new ResourceNode(slot.name, ResourceNodeType.DeploymentSlot);
+            node.armId = slot.armId;
+            node.data = slot.data;
+            node.configurationError = slot.configurationError;
+            node.tags = slot.tags;
+            node.environmentVariables = slot.environmentVariables;
+            node.environmentVariablesError = slot.environmentVariablesError;
+            node.tenantId = app.tenantId;
+            node.parent = app;
+            return node;
+        });
+    }
+
     private appNode(app: AppResourceInfo, type: ResourceNodeType, group: ResourceNode): ResourceNode {
         const node = new ResourceNode(app.name, type);
         node.armId = app.armId;
         node.data = app.data;
+        node.configurationError = app.configurationError;
         node.tags = app.tags;
         node.environmentVariables = app.environmentVariables;
+        node.environmentVariablesError = app.environmentVariablesError;
         node.tenantId = group.tenantId;
         node.parent = group;
         return node;
@@ -238,7 +527,8 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
     private isResourceLeaf(element: ResourceNode): boolean {
         return element.type === ResourceNodeType.LogicApp
             || element.type === ResourceNodeType.Function
-            || element.type === ResourceNodeType.WebService;
+            || element.type === ResourceNodeType.WebService
+            || element.type === ResourceNodeType.DeploymentSlot;
     }
 
     private collapsibleStateOf(element: ResourceNode): vscode.TreeItemCollapsibleState {
@@ -246,6 +536,18 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
             case ResourceNodeType.Tenant:
             case ResourceNodeType.Subscription:
             case ResourceNodeType.ResourceGroup:
+                // under the active filter the groups with matches expand,
+                // so the matching resources are visible without extra clicks
+                return this.activeTreeFilter && (element.visibleMatchCount ?? 0) > 0
+                    ? vscode.TreeItemCollapsibleState.Expanded
+                    : vscode.TreeItemCollapsibleState.Collapsed;
+            case ResourceNodeType.Function:
+            case ResourceNodeType.WebService:
+                // expandable for the deployment slots; an app without slots just shows no children.
+                // Under the filter an app expands when its match lives in a loaded slot
+                if (this.activeTreeFilter && element.children?.some((slot) => (slot.filterMatches?.length ?? 0) > 0)) {
+                    return vscode.TreeItemCollapsibleState.Expanded;
+                }
                 return vscode.TreeItemCollapsibleState.Collapsed;
             default:
                 return vscode.TreeItemCollapsibleState.None;
@@ -266,6 +568,11 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
                 return icon("Function-Apps.svg");
             case ResourceNodeType.WebService:
                 return icon("App-Services.svg");
+            case ResourceNodeType.DeploymentSlot:
+                // a slot wears the icon of its parent app
+                return element.parent?.type === ResourceNodeType.Function
+                    ? icon("Function-Apps.svg")
+                    : icon("App-Services.svg");
             case ResourceNodeType.SignIn:
                 return new vscode.ThemeIcon("sign-in");
             case ResourceNodeType.Error:
@@ -278,11 +585,15 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
     }
 
     private tooltipOf(element: ResourceNode): vscode.MarkdownString | string {
-        if (element.armId) {
-            return element.armId;
+        const lines = [element.armId ?? element.label];
+        if (element.configurationError) {
+            lines.push(`Configuration: ${element.configurationError}`);
+        }
+        if (element.environmentVariablesError) {
+            lines.push(`App settings: ${element.environmentVariablesError}`);
         }
 
-        return element.label;
+        return lines.join("\n");
     }
 
     private contextValueOf(element: ResourceNode): string | undefined {

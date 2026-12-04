@@ -1,13 +1,16 @@
 import * as vscode from "vscode";
 
 import { signIn } from "./azure/auth";
-import { TelescopeService } from "./azure/telescopeService";
+import { disposeRegexWorker } from "./filtering/safeRegex";
+import { TelescopeService, type SubscriptionInfo } from "./azure/telescopeService";
 import { DetailsPanel } from "./details/detailsPanel";
 import { ResourceNode, ResourceNodeType } from "./models/resourceNode";
 import { SearchController } from "./search/searchController";
 import { TelescopeTreeProvider } from "./tree/telescopeTreeProvider";
 
 export function activate(context: vscode.ExtensionContext): void {
+    console.log("[Telescope] extension is active");
+
     const service = new TelescopeService();
     const provider = new TelescopeTreeProvider(service, context.extensionUri);
     const treeView = vscode.window.createTreeView("telescopeResources", {
@@ -15,7 +18,22 @@ export function activate(context: vscode.ExtensionContext): void {
         canSelectMany: true,
         showCollapseAll: true,
     });
-    const search = new SearchController(provider, treeView, context.extensionUri);
+    provider.attachTreeView(treeView);
+    const search = new SearchController(service, provider, treeView, context.extensionUri, context.globalState);
+    DetailsPanel.setReloader((node) => reloadResourceDetails(service, node));
+
+    // the app-settings cache retention; "do not store" (0, the default) keeps the secrets out of the memory
+    const applyAppSettingsRetention = () => {
+        service.applyAppSettingsRetention(
+            vscode.workspace.getConfiguration("telescope.cache").get<number>("appSettingsRetention", 0) ?? 0,
+        );
+    };
+    applyAppSettingsRetention();
+    const retentionSubscription = vscode.workspace.onDidChangeConfiguration((event) => {
+        if (event.affectsConfiguration("telescope.cache.appSettingsRetention")) {
+            applyAppSettingsRetention();
+        }
+    });
 
     // the cancel button of the view title is only visible while something is loading
     const loadingSubscription = service.onLoadingChange((isLoading) => {
@@ -53,7 +71,7 @@ export function activate(context: vscode.ExtensionContext): void {
     register("telescope.openDetails", (node?: ResourceNode) => {
         const target = singleTarget(node);
         if (target) {
-            DetailsPanel.open(target, undefined, context.extensionUri);
+            DetailsPanel.open(target, provider.activeFilter, context.extensionUri);
         }
     });
 
@@ -102,11 +120,74 @@ export function activate(context: vscode.ExtensionContext): void {
         provider.refresh(node);
     });
 
-    context.subscriptions.push(treeView, loadingSubscription);
+    context.subscriptions.push(treeView, loadingSubscription, retentionSubscription);
 }
 
 export function deactivate(): void {
-    // nothing to clean up beyond the subscriptions
+    // kill a regex worker that may still be inside a timed-out match
+    disposeRegexWorker();
+}
+
+async function reloadResourceDetails(service: TelescopeService, node: ResourceNode): Promise<void> {
+    const target = locateReloadTarget(node);
+    if (!target) {
+        return;
+    }
+
+    if (node.type === ResourceNodeType.LogicApp) {
+        const loaded = await service.reloadLogicAppConfiguration(target.subscription, target.resourceGroupName, target.siteName);
+        node.data = loaded.data;
+        node.configurationError = loaded.configurationError;
+        return;
+    }
+
+    const loaded = await service.reloadWebAppDetails(target.subscription, target.resourceGroupName, target.siteName, target.slotName);
+    node.data = loaded.data;
+    node.configurationError = loaded.configurationError;
+    node.environmentVariables = loaded.environmentVariables;
+    node.environmentVariablesError = loaded.environmentVariablesError;
+}
+
+function locateReloadTarget(node: ResourceNode): {
+    subscription: SubscriptionInfo;
+    resourceGroupName: string;
+    siteName: string;
+    slotName?: string;
+} | undefined {
+    const describe = (
+        subscription: ResourceNode | undefined,
+        group: ResourceNode | undefined,
+        siteName: string,
+        slotName?: string,
+    ) => {
+        if (!subscription || !group || !siteName) {
+            return undefined;
+        }
+
+        return {
+            subscription: {
+                subscriptionId: subscription.id,
+                displayName: subscription.label,
+                tenantId: subscription.tenantId ?? "",
+            },
+            resourceGroupName: group.id,
+            siteName,
+            slotName,
+        };
+    };
+
+    if (node.type === ResourceNodeType.DeploymentSlot) {
+        const app = node.parent;
+        return describe(app?.parent?.parent, app?.parent, app?.id ?? "", node.id);
+    }
+
+    if (node.type === ResourceNodeType.Function
+        || node.type === ResourceNodeType.WebService
+        || node.type === ResourceNodeType.LogicApp) {
+        return describe(node.parent?.parent, node.parent, node.id);
+    }
+
+    return undefined;
 }
 
 function isActableNode(node: ResourceNode): boolean {

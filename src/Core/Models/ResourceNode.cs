@@ -1,5 +1,6 @@
 ﻿using Cats.Telescope.VsExtension.Core.Enums;
 using Cats.Telescope.VsExtension.Core.Extensions;
+using Cats.Telescope.VsExtension.Core.Utils;
 using Cats.Telescope.VsExtension.Mvvm.Commands;
 using Microsoft.VisualStudio.Shell;
 using System;
@@ -18,7 +19,11 @@ internal class ResourceNode : ViewModelBase
 {
     #region Fields
 
-    private readonly Func<Task<IEnumerable<ResourceNode>>> _loadMoreAction;
+    private Func<Task<IEnumerable<ResourceNode>>> _loadMoreAction;
+    private readonly RetryableLoad<string> _dataLoad = new();
+    private readonly RetryableLoad<Dictionary<string, string>> _environmentVariablesLoad = new();
+    private string _data;
+    private Dictionary<string, string> _environmentVariables;
     private ObservableCollection<ResourceNode> _resourceNodes;
     private bool _isLoaded;
     private bool _isVisible;
@@ -98,9 +103,28 @@ internal class ResourceNode : ViewModelBase
     public string ArmId { get; set; }
 
     /// <summary>
-    /// Node data(usually - json of the resource properties)
+    /// Node data(usually - json of the resource properties); materialized on demand
+    /// by <see cref="EnsureDataAsync"/> when a loader is set
     /// </summary>
-    public string Data { get; set; }
+    public string Data
+    {
+        get => _data;
+        set
+        {
+            _data = value;
+            RaisePropertyChanged();
+        }
+    }
+
+    /// <summary>
+    /// Loads the node data on demand; used to avoid materializing the configuration
+    /// JSON of every app in the tree
+    /// </summary>
+    public Func<Task<string>> DataLoader
+    {
+        get => _dataLoad.Loader;
+        set => _dataLoad.Loader = value;
+    }
 
     /// <summary>
     /// Link to the resource in Azure Portal
@@ -113,9 +137,28 @@ internal class ResourceNode : ViewModelBase
     public Dictionary<string, string> Tags { get; set; }
 
     /// <summary>
-    /// Resource environment variables (app settings)
+    /// Resource environment variables (app settings); materialized on demand by
+    /// <see cref="EnsureEnvironmentVariablesAsync"/> when a loader is set
     /// </summary>
-    public Dictionary<string, string> EnvironmentVariables { get; set; }
+    public Dictionary<string, string> EnvironmentVariables
+    {
+        get => _environmentVariables;
+        set
+        {
+            _environmentVariables = value;
+            RaisePropertyChanged();
+        }
+    }
+
+    /// <summary>
+    /// Loads the environment variables on demand; they cost an extra ARM request per
+    /// app, so they are only fetched when the node is selected or a filter needs them
+    /// </summary>
+    public Func<Task<Dictionary<string, string>>> EnvironmentVariablesLoader
+    {
+        get => _environmentVariablesLoad.Loader;
+        set => _environmentVariablesLoad.Loader = value;
+    }
 
     /// <summary>
     /// Resource type. The value is <see cref="ResourceNodeType"/>
@@ -258,6 +301,38 @@ internal class ResourceNode : ViewModelBase
     #region Methods
 
     /// <summary>
+    /// Materializes <see cref="Data"/>; concurrent callers share the same load.
+    /// A failure or cancellation is not memoized — the loader is restored so the next call retries.
+    /// </summary>
+    public Task<string> EnsureDataAsync() => _dataLoad.EnsureAsync(PublishDataAsync);
+
+    /// <summary>
+    /// Materializes <see cref="EnvironmentVariables"/>; concurrent callers share the same load.
+    /// A failure or cancellation is not memoized — the loader is restored so the next call retries.
+    /// </summary>
+    public Task<Dictionary<string, string>> EnsureEnvironmentVariablesAsync()
+        => _environmentVariablesLoad.EnsureAsync(PublishEnvironmentVariablesAsync);
+
+    /// <summary>
+    /// Publishes configuration JSON on the UI thread. Runs outside the load lock, so the
+    /// thread switch cannot deadlock against a caller that already holds it.
+    /// </summary>
+    private async Task PublishDataAsync(string data)
+    {
+        await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+        Data = data;
+    }
+
+    /// <summary>
+    /// Publishes app settings on the UI thread. Same threading rules as <see cref="PublishDataAsync"/>.
+    /// </summary>
+    private async Task PublishEnvironmentVariablesAsync(Dictionary<string, string> environmentVariables)
+    {
+        await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+        EnvironmentVariables = environmentVariables;
+    }
+
+    /// <summary>
     /// Handles expanding of the node
     /// </summary>
     /// <param name="parameter">any <see cref="object"/> parameter</param>
@@ -278,14 +353,20 @@ internal class ResourceNode : ViewModelBase
 
         _isLoaded = true;
 
-        if (_loadMoreAction != null)
+        // take the delegate out of the field: its closure captures the Azure SDK resources
+        // and the view model, which should not be kept alive once the load has succeeded;
+        // on failure it is put back so the retry link keeps working
+        Func<Task<IEnumerable<ResourceNode>>> loadMoreAction = _loadMoreAction;
+        _loadMoreAction = null;
+
+        if (loadMoreAction != null)
         {
             try
             {
                 // show an inline loading indicator while the children are being loaded
                 ResourceNodes.Add(new ResourceNode("Loading...", ResourceNodeType.Empty));
 
-                IEnumerable<ResourceNode> children = await _loadMoreAction();
+                IEnumerable<ResourceNode> children = await loadMoreAction();
 
                 // back to the UI thread to update the nodes collection
                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
@@ -318,12 +399,16 @@ internal class ResourceNode : ViewModelBase
             catch (OperationCanceledException)
             {
                 // the loading has been cancelled by the user
+                _loadMoreAction = loadMoreAction;
+
                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
                 ResourceNodes.Clear();
             }
             catch(Exception ex)
             {
                 // replace the loading placeholder with a retryable error node
+                _loadMoreAction = loadMoreAction;
+
                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
                 ResourceNodes.Clear();
 

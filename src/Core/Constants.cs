@@ -1,4 +1,6 @@
-﻿namespace Cats.Telescope.VsExtension.Core;
+﻿using System;
+
+namespace Cats.Telescope.VsExtension.Core;
 
 /// <summary>
 /// The extension constants
@@ -14,6 +16,24 @@ internal static class TelescopeConstants
         /// Presents a delay to wait before applying the entered value
         /// </summary>
         public const int Delay = 250;
+
+        /// <summary>
+        /// Cap for a single match of a user-supplied pattern. Catastrophic
+        /// backtracking (for example <c>(a+)+$</c> over a large Logic App
+        /// definition) would otherwise freeze Visual Studio.
+        /// </summary>
+        public static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(1);
+
+        /// <summary>
+        /// Shown when <see cref="MatchTimeout"/> elapses. The pass yields no matches.
+        /// </summary>
+        public const string PatternTooComplexHint = "The pattern is too complex";
+
+        /// <summary>
+        /// Pause before rescanning a document for search marks, so a burst of
+        /// keystrokes costs one pass instead of one per character.
+        /// </summary>
+        public const int MatchMarksDebounceMilliseconds = 150;
     }
 
     internal static class Clipboard

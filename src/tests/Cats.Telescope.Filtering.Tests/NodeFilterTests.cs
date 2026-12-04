@@ -1,4 +1,6 @@
+using Cats.Telescope.VsExtension.Core;
 using Cats.Telescope.VsExtension.Core.Models;
+using System;
 using System.Text.RegularExpressions;
 using Xunit;
 
@@ -57,6 +59,17 @@ public class NodeFilterTests
 
         Assert.Null(nullFilter.EffectiveSearchText);
         Assert.Equal(string.Empty, emptyFilter.EffectiveSearchText);
+    }
+
+    [Fact]
+    public void Matcher_UsesOneSecondMatchTimeout()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(1), TelescopeConstants.Filter.MatchTimeout);
+
+        NodeFilter filter = new() { SearchText = "invoice", IsRegex = true };
+
+        Assert.NotNull(filter.Matcher);
+        Assert.Equal(TelescopeConstants.Filter.MatchTimeout, filter.Matcher.MatchTimeout);
     }
 
     [Fact]

@@ -1,3 +1,5 @@
+import type { FilterMatch } from "../filtering/nodeFilterResult";
+
 /**
  * Port of src/Core/Enums/ResourceNodeType.cs
  */
@@ -44,11 +46,30 @@ export class ResourceNode {
     /** Resource environment variables (app settings) */
     public environmentVariables?: Record<string, string> | null;
 
+    /** Set when configuration JSON failed to load, so an empty tab is not mistaken for no configuration */
+    public configurationError?: string;
+
+    /** Set when app settings failed to load, so an empty tab is not mistaken for no settings */
+    public environmentVariablesError?: string;
+
     /** The tenant of the subscription the resource belongs to (portal links) */
     public tenantId?: string;
 
     /** Child nodes; undefined means "not loaded yet" */
     public children: ResourceNode[] | undefined;
+
+    /**
+     * Bumped by refresh. A load captures the value it started with and does not
+     * write children if refresh has moved on, so a stale Azure response cannot
+     * overwrite the newer load.
+     */
+    public loadGeneration = 0;
+
+    /** Results of the active tree filter applied to this node (transient, the port of the C# FilterMatches) */
+    public filterMatches?: FilterMatch[];
+
+    /** How many descendant resources match the active filter (container nodes only, transient) */
+    public visibleMatchCount?: number;
 
     /** Set when the last children load failed; the tree shows a retry item */
     public loadFailed = false;

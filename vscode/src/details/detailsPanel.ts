@@ -1,13 +1,22 @@
+import { randomBytes } from "crypto";
 import * as vscode from "vscode";
 
-import { filterByLabels } from "../filtering/filterBy";
-import type { FilterMatch } from "../filtering/nodeFilterResult";
+import { describeLoadFailure } from "../azure/loadFailure";
+import type { EnvVarRow } from "./envProjection";
+import { projectEnvironmentVariables } from "./envProjection";
+import type { NodeFilter } from "../filtering/nodeFilter";
 import { ResourceNode, ResourceNodeType } from "../models/resourceNode";
+import { isAllowedPortalUrl } from "./portalUrl";
 
 /**
  * The resource details pane of the VS Code port: a webview with the three
  * tabs of the WPF original - Configuration JSON, Tags and Environment
- * variables (app settings) - with copy actions and masked values.
+ * variables (app settings). The matches of the active search filter are
+ * highlighted inside the tab contents, and the Configuration JSON gets
+ * clickable hit marks next to the scrollbar, like the AvalonEdit marks
+ * of the Visual Studio extension. The tab badges are computed by the same
+ * webview regex that highlights the text, so a badge always means
+ * "this tab has visible matches".
  */
 interface DetailsPayload {
     name: string;
@@ -16,9 +25,15 @@ interface DetailsPayload {
     armId: string;
     portalUrl: string | null;
     configJson: string | null;
+    /** Set when the configuration request failed. The JSON may still hold a slot fallback. */
+    configError: string | null;
     tags: Record<string, string> | null;
-    envVars: Record<string, string> | null;
-    matchCounts: Record<string, number>;
+    /** Set when app settings failed to load. Distinct from an app that has no settings. */
+    envError: string | null;
+    /** Keys and hidden-value match counts. The values themselves are not part of the page. */
+    envVars: EnvVarRow[] | null;
+    /** The active search filter (an already-escaped regex pattern + case mode), or null */
+    filter: { pattern: string; ignoreCase: boolean } | null;
 }
 
 const kindLabels: Readonly<Partial<Record<ResourceNodeType, string>>> = {
@@ -31,13 +46,33 @@ const kindLabels: Readonly<Partial<Record<ResourceNodeType, string>>> = {
 export class DetailsPanel {
     private static readonly openPanels = new Map<string, DetailsPanel>();
 
+    /** Reloads configuration and app settings for the details Retry button. */
+    private static reloader: ((node: ResourceNode) => Promise<void>) | undefined;
+
+    public static setReloader(reloader: (node: ResourceNode) => Promise<void>): void {
+        DetailsPanel.reloader = reloader;
+    }
+
     private readonly panel: vscode.WebviewPanel;
+
+    /** App-setting values. Sent to the page only after Show values, never in the initial HTML. */
+    private envValues: string[] | null;
+
+    private node: ResourceNode;
+
+    private filter: NodeFilter | undefined;
 
     private constructor(
         armId: string,
-        payload: DetailsPayload,
+        node: ResourceNode,
+        filter: NodeFilter | undefined,
+        private payload: DetailsPayload,
+        envValues: string[] | null,
         private readonly extensionUri: vscode.Uri,
     ) {
+        this.node = node;
+        this.filter = filter;
+        this.envValues = envValues;
         this.panel = vscode.window.createWebviewPanel(
             "telescope.details",
             `${payload.name} — Telescope`,
@@ -55,31 +90,31 @@ export class DetailsPanel {
                 vscode.env.clipboard.writeText(message.text);
                 vscode.window.showInformationMessage("Telescope: copied to the clipboard.");
             } else if (message.type === "open" && message.text !== undefined) {
-                vscode.env.openExternal(vscode.Uri.parse(message.text));
+                // only the portal link this page was given, never an arbitrary URI
+                if (isAllowedPortalUrl(message.text, this.payload.portalUrl)) {
+                    void vscode.env.openExternal(vscode.Uri.parse(message.text));
+                }
+            } else if (message.type === "reveal-env") {
+                void this.panel.webview.postMessage({ type: "env-values", values: this.envValues ?? [] });
+            } else if (message.type === "retry-details") {
+                void this.retryDetails();
             }
         });
 
         this.panel.onDidDispose(() => DetailsPanel.openPanels.delete(armId));
     }
 
-    public static open(node: ResourceNode, matches: FilterMatch[] | undefined, extensionUri: vscode.Uri): void {
+    /**
+     * Opens (or focuses) the details of a resource; the contents are highlighted
+     * with the active filter - the accepted search query or the tree filter
+     */
+    public static open(node: ResourceNode, filter: NodeFilter | undefined, extensionUri: vscode.Uri): void {
         const armId = node.armId ?? node.id;
         const existing = DetailsPanel.openPanels.get(armId);
 
-        if (existing) {
-            existing.panel.title = `${node.label} — Telescope`;
-            existing.panel.reveal();
-            return;
-        }
-
-        const matchCounts: Record<string, number> = {};
-        for (const match of matches ?? []) {
-            const label = filterByLabels[match.by];
-            matchCounts[label] = (matchCounts[label] ?? 0) + match.count;
-        }
-
         const subscription = node.parent?.parent;
         const resourceGroup = node.parent;
+        const projected = projectEnvironmentVariables(node.environmentVariables, filter);
         const payload: DetailsPayload = {
             name: node.label,
             kindLabel: kindLabels[node.type] ?? "Resource",
@@ -87,12 +122,45 @@ export class DetailsPanel {
             armId,
             portalUrl: node.linkToResource ?? null,
             configJson: node.data ?? null,
+            configError: node.configurationError ?? null,
             tags: node.tags ?? null,
-            envVars: node.environmentVariables ?? null,
-            matchCounts,
+            envError: node.environmentVariablesError ?? null,
+            envVars: projected.rows,
+            filter: filter
+                ? { pattern: filter.effectiveSearchText ?? "", ignoreCase: filter.ignoreCase }
+                : null,
         };
 
-        DetailsPanel.openPanels.set(armId, new DetailsPanel(armId, payload, extensionUri));
+        if (existing) {
+            // re-render for the new filter, like the VS pane re-highlights as the query changes.
+            // values stay off the page until Show values is clicked again
+            existing.node = node;
+            existing.filter = filter;
+            existing.envValues = projected.values;
+            existing.payload = payload;
+            existing.panel.title = `${node.label} — Telescope`;
+            existing.panel.webview.html = existing.renderHtml(payload);
+            existing.panel.reveal();
+            return;
+        }
+
+        DetailsPanel.openPanels.set(armId, new DetailsPanel(armId, node, filter, payload, projected.values, extensionUri));
+    }
+
+    /** Asks the extension to reload this resource, then re-renders from the updated node. */
+    private async retryDetails(): Promise<void> {
+        const reloader = DetailsPanel.reloader;
+        if (!reloader) {
+            return;
+        }
+
+        try {
+            await reloader(this.node);
+        } catch (error) {
+            this.node.configurationError = describeLoadFailure(error);
+        }
+
+        DetailsPanel.open(this.node, this.filter, this.extensionUri);
     }
 
     private renderHtml(payload: DetailsPayload): string {
@@ -129,10 +197,49 @@ export class DetailsPanel {
         }
         section { display: none; }
         section.active { display: block; }
+        .config-area { position: relative; }
+        .scroll-container { position: relative; overflow: auto; max-height: 70vh; }
         pre {
             font-family: var(--vscode-editor-font-family); font-size: var(--vscode-editor-font-size);
             background-color: var(--vscode-textCodeBlock-background); padding: 10px; border-radius: 4px;
-            overflow: auto; max-height: 70vh; white-space: pre;
+            margin: 0; white-space: pre; padding-right: 18px;
+        }
+        /* the collapsible JSON tree */
+        .j-tree {
+            font-family: var(--vscode-editor-font-family); font-size: var(--vscode-editor-font-size);
+            background-color: var(--vscode-textCodeBlock-background); padding: 10px; border-radius: 4px;
+            overflow: auto; max-height: 70vh;
+        }
+        .j-row { line-height: 1.45; }
+        .j-children { margin-left: 6px; padding-left: 12px; border-left: 1px dotted var(--vscode-panel-border); }
+        .j-collapsed > .j-children { display: none; }
+        .j-caret, .j-summary {
+            cursor: pointer; user-select: none;
+            color: var(--vscode-descriptionForeground);
+        }
+        .j-caret { display: inline-block; width: 1.1em; }
+        .j-caret:hover, .j-summary:hover { color: var(--vscode-foreground); }
+        .j-caret-hits { color: var(--vscode-editorOverviewRuler-findMatchForeground, #d18616); font-weight: 700; }
+        .j-hits { color: var(--vscode-editorOverviewRuler-findMatchForeground, #d18616); }
+        .j-key { color: var(--vscode-charts-blue, #9cdcfe); }
+        .j-str { color: var(--vscode-charts-orange, #ce9178); word-break: break-all; }
+        .j-num { color: var(--vscode-charts-green, #b5cea8); }
+        .j-bool { color: var(--vscode-charts-purple, #c586c0); }
+        .j-punct { color: var(--vscode-descriptionForeground); }
+        .hits { position: absolute; top: 0; right: 0; bottom: 0; width: 12px; }
+        .hit {
+            position: absolute; right: 3px; width: 6px; min-height: 3px; border-radius: 1px; cursor: pointer;
+            background-color: var(--vscode-editorOverviewRuler-findMatchForeground, #d18616);
+        }
+        mark {
+            background-color: var(--vscode-editor-findMatchHighlightBackground, rgba(234, 92, 0, 0.33));
+            color: inherit; border-radius: 2px;
+        }
+        /* a masked value that contains matches is highlighted itself - it shows
+           WHERE the matches are without leaking the secret's content or length */
+        .hit-mask {
+            background-color: var(--vscode-editor-findMatchHighlightBackground, rgba(234, 92, 0, 0.33));
+            border-radius: 2px; cursor: help;
         }
         table { border-collapse: collapse; width: 100%; margin-top: 6px; }
         td, th { text-align: left; padding: 4px 10px 4px 0; border-bottom: 1px solid var(--vscode-panel-border); vertical-align: top; }
@@ -153,9 +260,9 @@ export class DetailsPanel {
         ${payload.portalUrl ? `<button data-message="open" data-text="${escapeAttribute(payload.portalUrl)}">Open in Azure Portal</button>` : ""}
     </div>
     <nav class="tabs">
-        <button data-tab="config" class="active">Configuration JSON${badge(payload.matchCounts["config"])}</button>
-        <button data-tab="tags">Tags${badge((payload.matchCounts["tag keys"] ?? 0) + (payload.matchCounts["tag values"] ?? 0))}</button>
-        <button data-tab="env">Environment variables${badge((payload.matchCounts["env keys"] ?? 0) + (payload.matchCounts["env values"] ?? 0))}</button>
+        <button data-tab="config" class="active">Configuration JSON<span class="badge" id="badge-config" hidden></span></button>
+        <button data-tab="tags">Tags<span class="badge" id="badge-tags" hidden></span></button>
+        <button data-tab="env">Environment variables<span class="badge" id="badge-env" hidden></span></button>
     </nav>
     <section id="tab-config" class="active">
         <div id="config-content"></div>
@@ -172,12 +279,31 @@ export class DetailsPanel {
     </section>
     <script nonce="${nonce}">
         "use strict";
+        // a dead script must never fail silently again: the tabs stay lifeless,
+        // the content stays empty, and the only trace is this banner
+        window.onerror = function (message) {
+            document.body.insertAdjacentHTML("afterbegin",
+                '<div style="background:#5a1d1d;color:#f1a8a8;padding:6px 10px;margin-bottom:8px;font-family:monospace">Telescope details script error: ' + String(message) + "</div>");
+            return false;
+        };
         const vscode = acquireVsCodeApi();
         const DATA = ${data};
 
         function el(id) { return document.getElementById(id); }
         function text(value) { return value === null || value === undefined || value === "" ? "" : String(value); }
         function empty(message) { return '<p class="empty">' + message + "</p>"; }
+
+        function loadProblem(message) {
+            const box = document.createElement("div");
+            const paragraph = document.createElement("p");
+            paragraph.className = "empty";
+            paragraph.textContent = message;
+            const retry = document.createElement("button");
+            retry.textContent = "Retry";
+            retry.addEventListener("click", () => vscode.postMessage({ type: "retry-details" }));
+            box.append(paragraph, retry);
+            return box;
+        }
 
         // the copy buttons carry their payload in data-text
         for (const button of document.querySelectorAll("button[data-message]")) {
@@ -194,62 +320,468 @@ export class DetailsPanel {
             });
         }
 
+        // the highlighting of the found values, port of the VS details-pane highlighting
+        function makeFilter(spec) {
+            if (!spec || !spec.pattern) { return null; }
+            try { return new RegExp(spec.pattern, spec.ignoreCase ? "gi" : "g"); } catch (e) { return null; }
+        }
+
+        const regex = makeFilter(DATA.filter);
+
+        // the tab badges are computed by the same regex that highlights the text,
+        // so a badge always means "this tab has matches"
+        function setBadge(id, count) {
+            const badge = el(id);
+            badge.hidden = !(count > 0);
+            badge.textContent = count > 0 ? String(count) : "";
+        }
+
+        function countInObject(source, pattern) {
+            if (!source || !pattern) { return 0; }
+            let total = 0;
+            for (const [key, value] of Object.entries(source)) {
+                total += collectMatches(text(key), pattern).length;
+                total += collectMatches(text(value), pattern).length;
+            }
+            return total;
+        }
+
+        function collectMatches(source, pattern) {
+            const found = [];
+            if (!pattern) { return found; }
+            pattern.lastIndex = 0;
+            let match;
+            while ((match = pattern.exec(source)) !== null) {
+                if (match[0] === "") { pattern.lastIndex++; continue; }  // zero-length safety
+                found.push({ start: match.index, end: match.index + match[0].length });
+            }
+            pattern.lastIndex = 0;
+            return found;
+        }
+
+        function appendHighlighted(target, source, pattern, found) {
+            const positions = found || collectMatches(source, pattern);
+            let last = 0;
+            for (const position of positions) {
+                if (position.start > last) { target.appendChild(document.createTextNode(source.slice(last, position.start))); }
+                const mark = document.createElement("mark");
+                mark.textContent = source.slice(position.start, position.end);
+                target.appendChild(mark);
+                last = position.end;
+            }
+            if (last < source.length) { target.appendChild(document.createTextNode(source.slice(last))); }
+            return positions;
+        }
+
+        // ==== the collapsible JSON tree ====
+
+        function countJsonNodes(value) {
+            if (!value || typeof value !== "object") { return 1; }
+            let count = 1;
+            for (const key in value) {
+                count += countJsonNodes(value[key]);
+                if (count > 15000) { break; }
+            }
+            return count;
+        }
+
+        function jPunct(content) {
+            const span = document.createElement("span");
+            span.className = "j-punct";
+            span.textContent = content;
+            return span;
+        }
+
+        function jText(className, content, highlight) {
+            const span = document.createElement("span");
+            span.className = className;
+            if (highlight) { appendHighlighted(span, content, regex); }
+            else { span.textContent = content; }
+            return span;
+        }
+
+        /**
+         * Builds one row of the collapsible tree; returns the row and the number
+         * of search matches its whole subtree contains. A collapsed group shows
+         * a summary with that count, and its caret lights up when matches hide inside.
+         */
+        function buildJsonNode(key, value, comma, hideKey) {
+            const row = document.createElement("div");
+            row.className = "j-row";
+            let matches = 0;
+
+            if (value !== null && typeof value === "object") {
+                const isArray = Array.isArray(value);
+                const entries = isArray ? value.map((item, index) => [index, item]) : Object.entries(value);
+                const open = isArray ? "[" : "{";
+                const close = isArray ? "]" : "}";
+
+                if (key !== null && !hideKey) {
+                    row.appendChild(jText("j-key", JSON.stringify(key), true));
+                    row.appendChild(jPunct(": "));
+                }
+
+                const caret = document.createElement("span");
+                caret.className = "j-caret";
+                caret.textContent = "▾";
+                row.appendChild(caret);
+                row.appendChild(jPunct(open));
+
+                const summary = document.createElement("span");
+                summary.className = "j-summary";
+                summary.hidden = true;
+                summary.appendChild(jPunct("… " + entries.length + (isArray ? " items " : " keys ")));
+                row.appendChild(summary);
+
+                const children = document.createElement("div");
+                children.className = "j-children";
+
+                entries.forEach(([childKey, childValue], index) => {
+                    const child = buildJsonNode(childKey, childValue, index < entries.length - 1, isArray);
+                    children.appendChild(child.row);
+                    matches += child.matches;
+                });
+
+                const closeRow = document.createElement("div");
+                closeRow.className = "j-row";
+                closeRow.appendChild(jPunct(close + (comma ? "," : "")));
+                children.appendChild(closeRow);
+                row.appendChild(children);
+
+                if (matches > 0) {
+                    const hits = document.createElement("span");
+                    hits.className = "j-hits";
+                    hits.textContent = "· " + matches + " matches ";
+                    summary.appendChild(hits);
+                }
+                summary.appendChild(jPunct(close + (comma ? "," : "")));
+
+                const sync = () => {
+                    const collapsed = row.classList.contains("j-collapsed");
+                    caret.textContent = collapsed ? "▸" : "▾";
+                    summary.hidden = !collapsed;
+                    caret.classList.toggle("j-caret-hits", collapsed && matches > 0);
+                };
+                const toggle = () => {
+                    row.classList.toggle("j-collapsed");
+                    sync();
+                };
+                caret.addEventListener("click", toggle);
+                summary.addEventListener("click", toggle);
+                sync();
+
+                return { row, matches };
+            }
+
+            // a primitive leaf
+            if (key !== null && !hideKey) {
+                row.appendChild(jText("j-key", JSON.stringify(key), true));
+                matches += collectMatches(JSON.stringify(key), regex).length;
+                row.appendChild(jPunct(": "));
+            }
+
+            let valueSpan;
+            if (typeof value === "string") {
+                const text = JSON.stringify(value);
+                valueSpan = jText("j-str", text, true);
+                matches += collectMatches(text, regex).length;
+            } else if (typeof value === "number") {
+                valueSpan = jText("j-num", String(value), false);
+            } else if (typeof value === "boolean") {
+                valueSpan = jText("j-bool", String(value), false);
+            } else {
+                valueSpan = jText("j-bool", "null", false);
+            }
+            row.appendChild(valueSpan);
+            if (comma) { row.appendChild(jPunct(",")); }
+
+            return { row, matches };
+        }
+
+        // the previous plain-text rendering with the scrollbar hit marks
+        function renderPlainTextConfig() {
+            const area = el("config-content");
+            area.innerHTML = '<div class="config-area"><div class="scroll-container" id="config-scroll"></div><div class="hits" id="config-hits"></div></div>';
+
+            const pre = document.createElement("pre");
+            const found = appendHighlighted(pre, DATA.configJson, regex);
+            el("config-scroll").appendChild(pre);
+
+            const totalLines = DATA.configJson.split("\\n").length || 1;
+            const hitLines = [];
+            for (const position of found) {
+                const line = DATA.configJson.slice(0, position.start).split("\\n").length - 1;
+                if (hitLines.indexOf(line) === -1) { hitLines.push(line); }
+            }
+
+            const hitsBox = el("config-hits");
+            for (const line of hitLines) {
+                const hit = document.createElement("div");
+                hit.className = "hit";
+                hit.style.top = (line / totalLines * 100) + "%";
+                hit.title = "Line " + (line + 1);
+                hit.addEventListener("click", () => {
+                    const scroller = el("config-scroll");
+                    scroller.scrollTop = (line / totalLines) * (scroller.scrollHeight - scroller.clientHeight);
+                });
+                hitsBox.appendChild(hit);
+            }
+        }
+
+        // Configuration JSON tab: a collapsible JSON tree colored by type. The plain
+        // highlighted text (with the scrollbar hit marks) remains as the fallback
+        // for JSON that cannot be parsed or is too big to build a tree for
+        if (DATA.configJson) {
+            const totalMatches = regex ? collectMatches(DATA.configJson, regex).length : 0;
+            let parsed = null;
+            try { parsed = JSON.parse(DATA.configJson); } catch (error) { parsed = null; }
+
+            if (parsed !== null && countJsonNodes(parsed) <= 15000) {
+                const area = el("config-content");
+                const wrap = document.createElement("div");
+                wrap.className = "config-area";
+
+                const tree = document.createElement("div");
+                tree.className = "j-tree";
+
+                const hitsBox = document.createElement("div");
+                hitsBox.className = "hits";
+
+                wrap.append(tree, hitsBox);
+                area.replaceChildren(wrap);
+                tree.appendChild(buildJsonNode(null, parsed, false, false).row);
+
+                // the scrollbar marks follow the folded state: every visible <mark>
+                // gets a mark by its live position, a collapsed group hides its marks
+                // (the lit caret and the summary count stand in for them)
+                const syncHitMarks = () => {
+                    hitsBox.replaceChildren();
+                    if (!regex) { return; }
+
+                    const total = tree.scrollHeight;
+                    if (total <= 0) { return; }
+
+                    const treeTop = tree.getBoundingClientRect().top;
+                    const seenBuckets = [];
+                    for (const mark of tree.querySelectorAll("mark")) {
+                        const rect = mark.getBoundingClientRect();
+                        if (rect.width === 0 && rect.height === 0) { continue; } // inside a collapsed group
+
+                        const ratio = (rect.top - treeTop + tree.scrollTop) / total;
+                        const bucket = Math.round(ratio * 500);
+                        if (seenBuckets.indexOf(bucket) !== -1) { continue; }
+                        seenBuckets.push(bucket);
+
+                        const hit = document.createElement("div");
+                        hit.className = "hit";
+                        hit.style.top = (ratio * 100) + "%";
+                        hit.title = "Found match";
+                        hit.addEventListener("click", () => {
+                            tree.scrollTop = ratio * total - tree.clientHeight / 2;
+                        });
+                        hitsBox.appendChild(hit);
+                    }
+                };
+                syncHitMarks();
+                new MutationObserver(syncHitMarks).observe(tree, { attributes: true, attributeFilter: ["class"], subtree: true });
+            } else {
+                renderPlainTextConfig();
+            }
+            setBadge("badge-config", totalMatches);
+            if (DATA.configError) {
+                el("config-content").insertBefore(
+                    loadProblem("Configuration could not be loaded: " + DATA.configError + ". Showing a fallback."),
+                    el("config-content").firstChild);
+            }
+        } else if (DATA.configError) {
+            el("config-content").replaceChildren(loadProblem("Configuration could not be loaded: " + DATA.configError));
+            setBadge("badge-config", 0);
+        } else {
+            el("config-content").innerHTML = empty("No configuration JSON available for this resource");
+            setBadge("badge-config", 0);
+        }
+
+        // Tags tab
+        const tagsEntries = DATA.tags ? Object.entries(DATA.tags) : [];
+        setBadge("badge-tags", tagsEntries.length > 0 ? countInObject(DATA.tags, regex) : 0);
+        if (tagsEntries.length > 0) {
+            const wrap = document.createElement("div");
+            const toolbar = document.createElement("div");
+            toolbar.className = "toolbar";
+            const copyTags = document.createElement("button");
+            copyTags.textContent = "Copy";
+            copyTags.addEventListener("click", () =>
+                vscode.postMessage({ type: "copy", text: tagsEntries.map(([k, v]) => k + " = " + v).join("\\n") }));
+            toolbar.appendChild(copyTags);
+            const tableBox = document.createElement("div");
+            tableBox.id = "tags-table";
+            wrap.append(toolbar, tableBox);
+            el("tags-content").replaceChildren(wrap);
+            renderTable(tableBox, DATA.tags, false);
+        } else {
+            el("tags-content").innerHTML = empty("The resource has no tags");
+        }
+
+        // Environment variables tab - masked by default, like the VS extension.
+        // The initial page has keys and match counts only. Values arrive from the
+        // extension after Show values, so they are not in the HTML source.
+        // A masked value that contains matches gets its mask highlighted, and
+        // the tab badge counts those matches.
+        let revealed = false;
+        let envValues = null;
+
+        function envBadgeCount() {
+            if (!DATA.envVars || DATA.envVars.length === 0) { return 0; }
+            let total = 0;
+            for (const row of DATA.envVars) {
+                total += collectMatches(text(row.key), regex).length;
+                total += row.valueMatches || 0;
+            }
+            return total;
+        }
+
+        function renderEnv() {
+            const rows = DATA.envVars || [];
+            if (rows.length === 0) {
+                if (DATA.envError) {
+                    el("env-content").replaceChildren(loadProblem("Environment variables could not be loaded: " + DATA.envError));
+                } else {
+                    el("env-content").innerHTML = empty("No environment variables (app settings) available");
+                }
+                return;
+            }
+
+            const table = document.createElement("table");
+            const headRow = document.createElement("tr");
+            for (const caption of ["Name", "Value"]) {
+                const head = document.createElement("th");
+                head.textContent = caption;
+                headRow.appendChild(head);
+            }
+            table.appendChild(headRow);
+
+            rows.forEach((row, index) => {
+                const tr = document.createElement("tr");
+                const keyCell = document.createElement("th");
+                appendHighlighted(keyCell, text(row.key), regex);
+                tr.appendChild(keyCell);
+
+                const valueCell = document.createElement("td");
+                valueCell.className = "value";
+                if (!revealed) {
+                    const mask = document.createElement("span");
+                    mask.className = "masked";
+                    mask.textContent = "\\u2022\\u2022\\u2022\\u2022\\u2022\\u2022";
+                    if (row.valueMatches > 0) {
+                        mask.classList.add("hit-mask");
+                        mask.title = row.valueMatches + ' match(es) - use "Show values" to reveal';
+                    }
+                    valueCell.appendChild(mask);
+                } else if (!envValues || text(envValues[index]) === "") {
+                    const hint = document.createElement("span");
+                    hint.className = "masked";
+                    hint.textContent = "(empty)";
+                    valueCell.appendChild(hint);
+                } else {
+                    appendHighlighted(valueCell, text(envValues[index]), regex);
+                }
+                tr.appendChild(valueCell);
+                table.appendChild(tr);
+            });
+
+            el("env-content").replaceChildren(table);
+        }
+
+        window.addEventListener("message", (event) => {
+            const message = event.data;
+            if (!message || message.type !== "env-values" || !Array.isArray(message.values)) { return; }
+            envValues = message.values;
+            revealed = true;
+            const revealButton = el("reveal-values");
+            if (revealButton) { revealButton.textContent = "Hide values"; }
+            renderEnv();
+        });
+
+        renderEnv();
+        setBadge("badge-env", envBadgeCount());
+        if (DATA.envVars && DATA.envVars.length > 0) {
+            el("reveal-values").addEventListener("click", () => {
+                if (!revealed) {
+                    vscode.postMessage({ type: "reveal-env" });
+                    return;
+                }
+                revealed = false;
+                el("reveal-values").textContent = "Show values";
+                renderEnv();
+            });
+            el("copy-env").addEventListener("click", () => {
+                if (!revealed || !envValues) {
+                    vscode.postMessage({ type: "copy", text: DATA.envVars.map((row) => row.key).join("\\n") });
+                    return;
+                }
+                vscode.postMessage({
+                    type: "copy",
+                    text: DATA.envVars.map((row, index) => row.key + " = " + (envValues[index] ?? "")).join("\\n"),
+                });
+            });
+        } else {
+            el("reveal-values").style.display = "none";
+            el("copy-env").style.display = "none";
+        }
+
         function renderTable(container, source, maskValues) {
             const entries = source ? Object.entries(source) : [];
             if (entries.length === 0) {
                 container.innerHTML = empty("Nothing to show");
                 return;
             }
-            const rows = entries
-                .map(([key, value]) =>
-                    "<tr><th>" + escapeHtml(text(key)) + '</th><td class="value">' +
-                    (maskValues ? '<span class="masked">••••••</span>' : escapeHtml(text(value)) || '<span class="masked">(empty)</span>') +
-                    "</td></tr>")
-                .join("");
-            container.innerHTML = "<table><tr><th>Name</th><th>Value</th></tr>" + rows + "</table>";
-        }
 
-        function escapeHtml(value) {
-            return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-        }
+            const table = document.createElement("table");
+            const headRow = document.createElement("tr");
+            for (const caption of ["Name", "Value"]) {
+                const head = document.createElement("th");
+                head.textContent = caption;
+                headRow.appendChild(head);
+            }
+            table.appendChild(headRow);
 
-        // Configuration JSON tab
-        el("config-content").innerHTML = DATA.configJson
-            ? "<pre>" + escapeHtml(DATA.configJson) + "</pre>"
-            : empty("No configuration JSON available for this resource");
+            for (const [key, value] of entries) {
+                const row = document.createElement("tr");
 
-        // Tags tab
-        const tagsEntries = DATA.tags ? Object.entries(DATA.tags) : [];
-        el("tags-content").innerHTML = tagsEntries.length > 0
-            ? "<div class=\\"toolbar\\"><button id=\\"copy-tags\\">Copy</button></div><div id=\\"tags-table\\"></div>"
-            : empty("The resource has no tags");
-        if (tagsEntries.length > 0) {
-            renderTable(el("tags-table"), DATA.tags, false);
-            el("copy-tags").addEventListener("click", () =>
-                vscode.postMessage({ type: "copy", text: tagsEntries.map(([k, v]) => k + " = " + v).join("\\n") }));
-        }
+                const keyCell = document.createElement("th");
+                appendHighlighted(keyCell, text(key), regex);
+                row.appendChild(keyCell);
 
-        // Environment variables tab - masked by default, like the VS extension
-        let revealed = false;
-        function renderEnv() { renderTable(el("env-content"), DATA.envVars, !revealed); }
-        renderEnv();
-        if (DATA.envVars && Object.keys(DATA.envVars).length > 0) {
-            el("reveal-values").addEventListener("click", () => {
-                revealed = !revealed;
-                el("reveal-values").textContent = revealed ? "Hide values" : "Show values";
-                renderEnv();
-            });
-            el("copy-env").addEventListener("click", () => {
-                if (!revealed) {
-                    vscode.postMessage({ type: "copy", text: Object.keys(DATA.envVars).join("\\n") });
-                    return;
+                const valueCell = document.createElement("td");
+                valueCell.className = "value";
+                if (maskValues) {
+                    const mask = document.createElement("span");
+                    mask.className = "masked";
+                    mask.textContent = "\\u2022\\u2022\\u2022\\u2022\\u2022\\u2022";
+
+                    // the mask itself is highlighted when the hidden value contains matches,
+                    // so the user sees where to look without the secret being revealed
+                    if (regex) {
+                        const hiddenHits = collectMatches(text(value), regex).length;
+                        if (hiddenHits > 0) {
+                            mask.classList.add("hit-mask");
+                            mask.title = hiddenHits + ' match(es) - use "Show values" to reveal';
+                        }
+                    }
+                    valueCell.appendChild(mask);
+                } else if (text(value) === "") {
+                    const hint = document.createElement("span");
+                    hint.className = "masked";
+                    hint.textContent = "(empty)";
+                    valueCell.appendChild(hint);
+                } else {
+                    appendHighlighted(valueCell, text(value), regex);
                 }
-                vscode.postMessage({ type: "copy", text: Object.entries(DATA.envVars).map(([k, v]) => k + " = " + v).join("\\n") });
-            });
-        } else {
-            el("reveal-values").style.display = "none";
-            el("copy-env").style.display = "none";
-            el("env-content").innerHTML = empty("No environment variables (app settings) available");
+                row.appendChild(valueCell);
+                table.appendChild(row);
+            }
+
+            container.replaceChildren(table);
         }
     </script>
 </body>
@@ -257,17 +789,8 @@ export class DetailsPanel {
     }
 
     private generateNonce(): string {
-        const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        let nonce = "";
-        for (let i = 0; i < 32; i++) {
-            nonce += chars[Math.floor(Math.random() * chars.length)];
-        }
-        return nonce;
+        return randomBytes(16).toString("hex");
     }
-}
-
-function badge(count: number | undefined): string {
-    return count && count > 0 ? `<span class="badge">${count}</span>` : "";
 }
 
 function escapeHtml(value: string): string {
