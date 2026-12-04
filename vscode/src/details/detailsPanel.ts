@@ -2,6 +2,7 @@ import { randomBytes } from "crypto";
 import * as vscode from "vscode";
 
 import { describeLoadFailure } from "../azure/loadFailure";
+import { detailSurface } from "./detailSurface";
 import type { EnvVarRow } from "./envProjection";
 import { projectEnvironmentVariables } from "./envProjection";
 import type { NodeFilter } from "../filtering/nodeFilter";
@@ -14,9 +15,8 @@ import { isAllowedPortalUrl } from "./portalUrl";
  * variables (app settings). The matches of the active search filter are
  * highlighted inside the tab contents, and the Configuration JSON gets
  * clickable hit marks next to the scrollbar, like the AvalonEdit marks
- * of the Visual Studio extension. The tab badges are computed by the same
- * webview regex that highlights the text, so a badge always means
- * "this tab has visible matches".
+ * of the Visual Studio extension. A tab is highlighted only for a scope
+ * that is on, and its badge is the matcher count for that same scope.
  */
 interface DetailsPayload {
     name: string;
@@ -32,8 +32,22 @@ interface DetailsPayload {
     envError: string | null;
     /** Keys and hidden-value match counts. The values themselves are not part of the page. */
     envVars: EnvVarRow[] | null;
-    /** The active search filter (an already-escaped regex pattern + case mode), or null */
-    filter: { pattern: string; ignoreCase: boolean } | null;
+    /**
+     * The active search filter, or null. Counts and highlight flags come from the
+     * same matcher as the tree, so a badge of 0 is a tab with no painted hits.
+     */
+    filter: {
+        pattern: string;
+        ignoreCase: boolean;
+        highlightConfiguration: boolean;
+        highlightTagKeys: boolean;
+        highlightTagValues: boolean;
+        highlightEnvironmentKeys: boolean;
+        highlightEnvironmentValues: boolean;
+        configurationCount: number;
+        tagsCount: number;
+        environmentCount: number;
+    } | null;
 }
 
 const kindLabels: Readonly<Partial<Record<ResourceNodeType, string>>> = {
@@ -46,6 +60,9 @@ const kindLabels: Readonly<Partial<Record<ResourceNodeType, string>>> = {
 export class DetailsPanel {
     private static readonly openPanels = new Map<string, DetailsPanel>();
 
+    /** The panel the tree selection rebinds when the selected resource has no panel of its own. */
+    private static lastShown: DetailsPanel | undefined;
+
     /** Reloads configuration and app settings for the details Retry button. */
     private static reloader: ((node: ResourceNode) => Promise<void>) | undefined;
 
@@ -54,6 +71,8 @@ export class DetailsPanel {
     }
 
     private readonly panel: vscode.WebviewPanel;
+
+    private armId: string;
 
     /** App-setting values. Sent to the page only after Show values, never in the initial HTML. */
     private envValues: string[] | null;
@@ -70,6 +89,7 @@ export class DetailsPanel {
         envValues: string[] | null,
         private readonly extensionUri: vscode.Uri,
     ) {
+        this.armId = armId;
         this.node = node;
         this.filter = filter;
         this.envValues = envValues;
@@ -83,6 +103,7 @@ export class DetailsPanel {
             },
         );
 
+        this.panel.title = `${payload.name} — Telescope`;
         this.panel.webview.html = this.renderHtml(payload);
 
         this.panel.webview.onDidReceiveMessage((message: { type: string; text?: string }) => {
@@ -101,7 +122,40 @@ export class DetailsPanel {
             }
         });
 
-        this.panel.onDidDispose(() => DetailsPanel.openPanels.delete(armId));
+        this.panel.onDidDispose(() => {
+            if (DetailsPanel.openPanels.get(this.armId) === this) {
+                DetailsPanel.openPanels.delete(this.armId);
+            }
+            if (DetailsPanel.lastShown === this) {
+                DetailsPanel.lastShown = undefined;
+            }
+        });
+    }
+
+    /**
+     * Points an already open details panel at the tree selection.
+     * Does nothing when no panel is open, so selecting a row does not pop a new one.
+     */
+    public static showSelection(node: ResourceNode, filter: NodeFilter | undefined, extensionUri: vscode.Uri): void {
+        if (DetailsPanel.openPanels.size === 0) {
+            return;
+        }
+
+        const armId = node.armId ?? node.id;
+        if (DetailsPanel.openPanels.has(armId)) {
+            DetailsPanel.open(node, filter, extensionUri);
+            return;
+        }
+
+        const current = DetailsPanel.lastShown;
+        if (!current) {
+            return;
+        }
+
+        DetailsPanel.openPanels.delete(current.armId);
+        current.armId = armId;
+        DetailsPanel.openPanels.set(armId, current);
+        DetailsPanel.open(node, filter, extensionUri);
     }
 
     /**
@@ -115,36 +169,51 @@ export class DetailsPanel {
         const subscription = node.parent?.parent;
         const resourceGroup = node.parent;
         const projected = projectEnvironmentVariables(node.environmentVariables, filter);
+        const surface = detailSurface(node, filter);
         const payload: DetailsPayload = {
-            name: node.label,
+            name: surface.header,
             kindLabel: kindLabels[node.type] ?? "Resource",
             path: [subscription?.label, resourceGroup?.label].filter(Boolean).join(" › "),
             armId,
             portalUrl: node.linkToResource ?? null,
-            configJson: node.data ?? null,
+            configJson: surface.configurationJson,
             configError: node.configurationError ?? null,
             tags: node.tags ?? null,
             envError: node.environmentVariablesError ?? null,
             envVars: projected.rows,
             filter: filter
-                ? { pattern: filter.effectiveSearchText ?? "", ignoreCase: filter.ignoreCase }
+                ? {
+                    pattern: filter.effectiveSearchText ?? "",
+                    ignoreCase: filter.ignoreCase,
+                    highlightConfiguration: surface.highlightConfiguration,
+                    highlightTagKeys: surface.highlightTagKeys,
+                    highlightTagValues: surface.highlightTagValues,
+                    highlightEnvironmentKeys: surface.highlightEnvironmentKeys,
+                    highlightEnvironmentValues: surface.highlightEnvironmentValues,
+                    configurationCount: surface.configurationCount,
+                    tagsCount: surface.tagsCount,
+                    environmentCount: surface.environmentCount,
+                }
                 : null,
         };
 
         if (existing) {
-            // re-render for the new filter, like the VS pane re-highlights as the query changes.
+            // re-render for the new filter or the newly selected resource.
             // values stay off the page until Show values is clicked again
             existing.node = node;
             existing.filter = filter;
             existing.envValues = projected.values;
             existing.payload = payload;
-            existing.panel.title = `${node.label} — Telescope`;
+            existing.panel.title = `${surface.header} — Telescope`;
             existing.panel.webview.html = existing.renderHtml(payload);
             existing.panel.reveal();
+            DetailsPanel.lastShown = existing;
             return;
         }
 
-        DetailsPanel.openPanels.set(armId, new DetailsPanel(armId, node, filter, payload, projected.values, extensionUri));
+        const created = new DetailsPanel(armId, node, filter, payload, projected.values, extensionUri);
+        DetailsPanel.openPanels.set(armId, created);
+        DetailsPanel.lastShown = created;
     }
 
     /** Asks the extension to reload this resource, then re-renders from the updated node. */
@@ -327,23 +396,19 @@ export class DetailsPanel {
         }
 
         const regex = makeFilter(DATA.filter);
+        const configRegex = DATA.filter && DATA.filter.highlightConfiguration ? regex : null;
+        const tagKeyRegex = DATA.filter && DATA.filter.highlightTagKeys ? regex : null;
+        const tagValueRegex = DATA.filter && DATA.filter.highlightTagValues ? regex : null;
+        const envKeyRegex = DATA.filter && DATA.filter.highlightEnvironmentKeys ? regex : null;
+        const envValueRegex = DATA.filter && DATA.filter.highlightEnvironmentValues ? regex : null;
 
-        // the tab badges are computed by the same regex that highlights the text,
-        // so a badge always means "this tab has matches"
+        // tab badges are the matcher counts for the scopes that are on.
+        // the regex below only paints a tab whose highlight flag is set, so a
+        // badge of 0 is a tab with no yellow marks
         function setBadge(id, count) {
             const badge = el(id);
             badge.hidden = !(count > 0);
             badge.textContent = count > 0 ? String(count) : "";
-        }
-
-        function countInObject(source, pattern) {
-            if (!source || !pattern) { return 0; }
-            let total = 0;
-            for (const [key, value] of Object.entries(source)) {
-                total += collectMatches(text(key), pattern).length;
-                total += collectMatches(text(value), pattern).length;
-            }
-            return total;
         }
 
         function collectMatches(source, pattern) {
@@ -395,7 +460,7 @@ export class DetailsPanel {
         function jText(className, content, highlight) {
             const span = document.createElement("span");
             span.className = className;
-            if (highlight) { appendHighlighted(span, content, regex); }
+            if (highlight) { appendHighlighted(span, content, configRegex); }
             else { span.textContent = content; }
             return span;
         }
@@ -476,7 +541,7 @@ export class DetailsPanel {
             // a primitive leaf
             if (key !== null && !hideKey) {
                 row.appendChild(jText("j-key", JSON.stringify(key), true));
-                matches += collectMatches(JSON.stringify(key), regex).length;
+                matches += collectMatches(JSON.stringify(key), configRegex).length;
                 row.appendChild(jPunct(": "));
             }
 
@@ -484,7 +549,7 @@ export class DetailsPanel {
             if (typeof value === "string") {
                 const text = JSON.stringify(value);
                 valueSpan = jText("j-str", text, true);
-                matches += collectMatches(text, regex).length;
+                matches += collectMatches(text, configRegex).length;
             } else if (typeof value === "number") {
                 valueSpan = jText("j-num", String(value), false);
             } else if (typeof value === "boolean") {
@@ -504,7 +569,7 @@ export class DetailsPanel {
             area.innerHTML = '<div class="config-area"><div class="scroll-container" id="config-scroll"></div><div class="hits" id="config-hits"></div></div>';
 
             const pre = document.createElement("pre");
-            const found = appendHighlighted(pre, DATA.configJson, regex);
+            const found = appendHighlighted(pre, DATA.configJson, configRegex);
             el("config-scroll").appendChild(pre);
 
             const totalLines = DATA.configJson.split("\\n").length || 1;
@@ -532,7 +597,6 @@ export class DetailsPanel {
         // highlighted text (with the scrollbar hit marks) remains as the fallback
         // for JSON that cannot be parsed or is too big to build a tree for
         if (DATA.configJson) {
-            const totalMatches = regex ? collectMatches(DATA.configJson, regex).length : 0;
             let parsed = null;
             try { parsed = JSON.parse(DATA.configJson); } catch (error) { parsed = null; }
 
@@ -556,7 +620,7 @@ export class DetailsPanel {
                 // (the lit caret and the summary count stand in for them)
                 const syncHitMarks = () => {
                     hitsBox.replaceChildren();
-                    if (!regex) { return; }
+                    if (!configRegex) { return; }
 
                     const total = tree.scrollHeight;
                     if (total <= 0) { return; }
@@ -587,7 +651,7 @@ export class DetailsPanel {
             } else {
                 renderPlainTextConfig();
             }
-            setBadge("badge-config", totalMatches);
+            setBadge("badge-config", DATA.filter ? DATA.filter.configurationCount : 0);
             if (DATA.configError) {
                 el("config-content").insertBefore(
                     loadProblem("Configuration could not be loaded: " + DATA.configError + ". Showing a fallback."),
@@ -603,7 +667,7 @@ export class DetailsPanel {
 
         // Tags tab
         const tagsEntries = DATA.tags ? Object.entries(DATA.tags) : [];
-        setBadge("badge-tags", tagsEntries.length > 0 ? countInObject(DATA.tags, regex) : 0);
+        setBadge("badge-tags", DATA.filter ? DATA.filter.tagsCount : 0);
         if (tagsEntries.length > 0) {
             const wrap = document.createElement("div");
             const toolbar = document.createElement("div");
@@ -617,7 +681,7 @@ export class DetailsPanel {
             tableBox.id = "tags-table";
             wrap.append(toolbar, tableBox);
             el("tags-content").replaceChildren(wrap);
-            renderTable(tableBox, DATA.tags, false);
+            renderTable(tableBox, DATA.tags, false, tagKeyRegex, tagValueRegex);
         } else {
             el("tags-content").innerHTML = empty("The resource has no tags");
         }
@@ -625,20 +689,10 @@ export class DetailsPanel {
         // Environment variables tab - masked by default, like the VS extension.
         // The initial page has keys and match counts only. Values arrive from the
         // extension after Show values, so they are not in the HTML source.
-        // A masked value that contains matches gets its mask highlighted, and
-        // the tab badge counts those matches.
+        // A masked value that contains matches gets its mask highlighted.
+        // The tab badge is the scoped matcher count, not a second recount.
         let revealed = false;
         let envValues = null;
-
-        function envBadgeCount() {
-            if (!DATA.envVars || DATA.envVars.length === 0) { return 0; }
-            let total = 0;
-            for (const row of DATA.envVars) {
-                total += collectMatches(text(row.key), regex).length;
-                total += row.valueMatches || 0;
-            }
-            return total;
-        }
 
         function renderEnv() {
             const rows = DATA.envVars || [];
@@ -663,7 +717,7 @@ export class DetailsPanel {
             rows.forEach((row, index) => {
                 const tr = document.createElement("tr");
                 const keyCell = document.createElement("th");
-                appendHighlighted(keyCell, text(row.key), regex);
+                appendHighlighted(keyCell, text(row.key), envKeyRegex);
                 tr.appendChild(keyCell);
 
                 const valueCell = document.createElement("td");
@@ -683,7 +737,7 @@ export class DetailsPanel {
                     hint.textContent = "(empty)";
                     valueCell.appendChild(hint);
                 } else {
-                    appendHighlighted(valueCell, text(envValues[index]), regex);
+                    appendHighlighted(valueCell, text(envValues[index]), envValueRegex);
                 }
                 tr.appendChild(valueCell);
                 table.appendChild(tr);
@@ -703,7 +757,7 @@ export class DetailsPanel {
         });
 
         renderEnv();
-        setBadge("badge-env", envBadgeCount());
+        setBadge("badge-env", DATA.filter ? DATA.filter.environmentCount : 0);
         if (DATA.envVars && DATA.envVars.length > 0) {
             el("reveal-values").addEventListener("click", () => {
                 if (!revealed) {
@@ -729,7 +783,7 @@ export class DetailsPanel {
             el("copy-env").style.display = "none";
         }
 
-        function renderTable(container, source, maskValues) {
+        function renderTable(container, source, maskValues, keyPattern, valuePattern) {
             const entries = source ? Object.entries(source) : [];
             if (entries.length === 0) {
                 container.innerHTML = empty("Nothing to show");
@@ -749,7 +803,7 @@ export class DetailsPanel {
                 const row = document.createElement("tr");
 
                 const keyCell = document.createElement("th");
-                appendHighlighted(keyCell, text(key), regex);
+                appendHighlighted(keyCell, text(key), keyPattern);
                 row.appendChild(keyCell);
 
                 const valueCell = document.createElement("td");
@@ -761,8 +815,8 @@ export class DetailsPanel {
 
                     // the mask itself is highlighted when the hidden value contains matches,
                     // so the user sees where to look without the secret being revealed
-                    if (regex) {
-                        const hiddenHits = collectMatches(text(value), regex).length;
+                    if (valuePattern) {
+                        const hiddenHits = collectMatches(text(value), valuePattern).length;
                         if (hiddenHits > 0) {
                             mask.classList.add("hit-mask");
                             mask.title = hiddenHits + ' match(es) - use "Show values" to reveal';
@@ -775,7 +829,7 @@ export class DetailsPanel {
                     hint.textContent = "(empty)";
                     valueCell.appendChild(hint);
                 } else {
-                    appendHighlighted(valueCell, text(value), regex);
+                    appendHighlighted(valueCell, text(value), valuePattern);
                 }
                 row.appendChild(valueCell);
                 table.appendChild(row);

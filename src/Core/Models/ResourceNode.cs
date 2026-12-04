@@ -29,6 +29,7 @@ internal class ResourceNode : ViewModelBase
     private bool _isVisible;
     private bool _isExpanded;
     private bool _isSelected;
+    private bool _isCurrent;
     private FilterMatchViewModel _filterMatches;
     private ResourceNode _parentNode;
 
@@ -224,6 +225,23 @@ internal class ResourceNode : ViewModelBase
             ParentNode?.RaisePropertyChanged(nameof(IsChecked));
 
             ApplySelectionToChildren();
+        }
+    }
+
+    /// <summary>
+    /// The tree's current item (the blue selection), distinct from the checkbox
+    /// <see cref="IsSelected"/> which cascades to children.
+    /// </summary>
+    public bool IsCurrent
+    {
+        get => _isCurrent;
+        set
+        {
+            if (_isCurrent == value)
+                return;
+
+            _isCurrent = value;
+            RaisePropertyChanged();
         }
     }
 

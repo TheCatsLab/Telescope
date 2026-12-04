@@ -2,6 +2,8 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 
 const vscodeState = vi.hoisted(() => ({
     html: "",
+    title: "",
+    created: 0,
     posted: [] as unknown[],
     messageHandler: undefined as undefined | ((message: { type: string; text?: string }) => void),
     openExternal: vi.fn(),
@@ -9,23 +11,28 @@ const vscodeState = vi.hoisted(() => ({
 
 vi.mock("vscode", () => ({
     window: {
-        createWebviewPanel: () => ({
-            webview: {
-                set html(value: string) { vscodeState.html = value; },
-                get html() { return vscodeState.html; },
-                onDidReceiveMessage(handler: (message: { type: string; text?: string }) => void) {
-                    vscodeState.messageHandler = handler;
-                    return { dispose() { /* unused */ } };
+        createWebviewPanel: (_viewType: string, title: string) => {
+            vscodeState.created += 1;
+            vscodeState.title = title;
+            return {
+                webview: {
+                    set html(value: string) { vscodeState.html = value; },
+                    get html() { return vscodeState.html; },
+                    onDidReceiveMessage(handler: (message: { type: string; text?: string }) => void) {
+                        vscodeState.messageHandler = handler;
+                        return { dispose() { /* unused */ } };
+                    },
+                    postMessage(message: unknown) {
+                        vscodeState.posted.push(message);
+                        return Promise.resolve(true);
+                    },
                 },
-                postMessage(message: unknown) {
-                    vscodeState.posted.push(message);
-                    return Promise.resolve(true);
-                },
-            },
-            onDidDispose: () => ({ dispose() { /* unused */ } }),
-            reveal() { /* unused */ },
-            title: "",
-        }),
+                onDidDispose: () => ({ dispose() { /* unused */ } }),
+                reveal() { /* unused */ },
+                get title() { return vscodeState.title; },
+                set title(value: string) { vscodeState.title = value; },
+            };
+        },
         showInformationMessage: () => undefined,
     },
     Uri: {
@@ -142,5 +149,60 @@ describe("details webview secrets and open", () => {
 
         expect(vscodeState.html).toContain('"envVars":null');
         expect(vscodeState.html).toContain('"envError":null');
+    });
+
+    it("rebinds the open panel to the selected resource and keeps each tab's count on that resource", () => {
+        const serviceTicket = "serviceticket-scheduled-to-readyforautodispatch-test-eu";
+        const unitFileLoad = "unitfileload-qualtydistrbn-test-eu-st-la";
+        const siteHost = `${unitFileLoad}.eastus-01.azurewebsites.net`;
+        const hiddenSetting = "unitfileload.eastus-01.azurewebsites.net";
+
+        const stuck = new ResourceNode(serviceTicket, ResourceNodeType.LogicApp);
+        stuck.armId = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Logic/workflows/serviceticket";
+        stuck.data = JSON.stringify({
+            name: serviceTicket,
+            accessEndpoint: "https://prod-44.westeurope.logic.azure.com/workflows/notify",
+        });
+
+        const selected = new ResourceNode(unitFileLoad, ResourceNodeType.WebService);
+        selected.armId = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Web/sites/unitfileload";
+        selected.data = JSON.stringify({
+            name: unitFileLoad,
+            hostNames: [siteHost],
+            enabledHostNames: [siteHost, `${unitFileLoad}.scm.eastus-01.azurewebsites.net`],
+        });
+        selected.environmentVariables = {
+            WEBSITE_HOSTNAME: hiddenSetting,
+            SCM_HOSTNAME: "unitfileload.scm.eastus-01.azurewebsites.net",
+            FUNCTIONS_WORKER_RUNTIME: "dotnet",
+        };
+
+        const environmentOnly = new NodeFilter({
+            searchText: "azurewebsite",
+            filterByOptions: FilterBy.ResourceEnvironmentVariableKeys | FilterBy.ResourceEnvironmentVariableValues,
+            ignoreCase: true,
+            isRegex: false,
+        });
+
+        const before = vscodeState.created;
+        DetailsPanel.open(stuck, environmentOnly, {} as never);
+        expect(vscodeState.created).toBe(before + 1);
+        expect(vscodeState.title).toContain(serviceTicket);
+
+        DetailsPanel.showSelection(selected, environmentOnly, {} as never);
+
+        expect(vscodeState.created).toBe(before + 1);
+        expect(vscodeState.title).toBe(`${unitFileLoad} — Telescope`);
+        expect(vscodeState.html).toContain(`"name":"${unitFileLoad}"`);
+        expect(vscodeState.html).not.toContain(serviceTicket);
+        expect(vscodeState.html).toContain(siteHost);
+        expect(vscodeState.html).not.toContain(hiddenSetting);
+        expect(vscodeState.html).toContain('"configurationCount":0');
+        expect(vscodeState.html).toContain('"highlightConfiguration":false');
+        expect(vscodeState.html).toContain('"environmentCount":2');
+        expect(vscodeState.html).toContain('"highlightEnvironmentValues":true');
+        expect(vscodeState.html).toContain("DATA.filter.highlightConfiguration ? regex : null");
+        expect(vscodeState.html).toContain("DATA.filter.configurationCount");
+        expect(vscodeState.html).toContain("DATA.filter.environmentCount");
     });
 });
