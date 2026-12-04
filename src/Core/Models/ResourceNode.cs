@@ -148,7 +148,7 @@ internal class ResourceNode : ViewModelBase
     /// <summary>
     /// Resource environment variables (app settings); materialized on demand by
     /// <see cref="EnsureEnvironmentVariablesAsync"/> when a loader is set.
-    /// Null with no <see cref="EnvironmentVariablesError"/> is a genuine empty bag.
+    /// A successful load returns a dictionary. An empty dictionary is a genuine empty bag.
     /// </summary>
     public Dictionary<string, string> EnvironmentVariables
     {

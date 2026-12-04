@@ -413,7 +413,7 @@ internal class TelescopeService : IDisposable
 
     /// <summary>
     /// Returns the environment variables (app settings) of a web app.
-    /// A failure is reported and not cached; a successful empty bag is <c>value: null</c> with no error.
+    /// A failure is reported and not cached; a successful empty bag is an empty dictionary with no error.
     /// </summary>
     /// <param name="siteId">id of a Microsoft.Web/sites resource</param>
     /// <param name="cancellationToken"></param>
@@ -570,24 +570,21 @@ internal class TelescopeService : IDisposable
                         slotInfo.EnvironmentVariables = environmentVariables.Value;
                     }
 
-                    if (configuration.Failed)
+                    // a failed slot configuration stays an error with Retry, even when
+                    // app settings loaded as a dictionary (empty or not)
+                    SlotConfigurationPane configurationPane = SlotConfiguration.Present(
+                        configuration,
+                        GetEnvironmentVariablesJson(environmentVariables.Value));
+
+                    if (configurationPane.ShowsErrorWithRetry)
                     {
-                        string fallback = GetEnvironmentVariablesJson(environmentVariables.Value);
-                        if (fallback != null)
-                        {
-                            // the JSON tab still has content from the settings bag
-                            slotInfo.Data = fallback;
-                        }
-                        else
-                        {
-                            slotInfo.ConfigurationError = configuration.Error;
-                            WebSiteSlotResource slotForRetry = slot;
-                            slotInfo.DataLoader = () => GetSlotConfigJsonOrThrowAsync(slotForRetry, CancellationToken.None);
-                        }
+                        slotInfo.ConfigurationError = configurationPane.Error;
+                        WebSiteSlotResource slotForRetry = slot;
+                        slotInfo.DataLoader = () => GetSlotConfigJsonOrThrowAsync(slotForRetry, CancellationToken.None);
                     }
                     else
                     {
-                        slotInfo.Data = configuration.Value ?? GetEnvironmentVariablesJson(environmentVariables.Value);
+                        slotInfo.Data = configurationPane.Data;
                     }
 
                     slots.Add(slotInfo);
@@ -618,8 +615,8 @@ internal class TelescopeService : IDisposable
     }
 
     /// <summary>
-    /// Returns the environment variables serialized as an indented JSON string;
-    /// used as the Configuration JSON fallback for slots whose configuration cannot be retrieved
+    /// Returns the environment variables serialized as an indented JSON string.
+    /// Used when a successful slot-configuration load has no payload.
     /// </summary>
     private static string GetEnvironmentVariablesJson(Dictionary<string, string> environmentVariables)
     {
@@ -630,29 +627,20 @@ internal class TelescopeService : IDisposable
 
     /// <summary>
     /// Returns the slot configuration serialized as an indented JSON string.
-    /// A missing configuration is a successful null; a 403 (or similar) is a loaded error.
+    /// A missing configuration is a successful null. Cancellation propagates.
+    /// Any other failure is <see cref="Loaded{T}.Fail"/> with a short message such as "Access denied (403)".
     /// </summary>
-    private static async Task<Loaded<string>> GetSlotConfigJsonAsync(WebSiteSlotResource slot, CancellationToken cancellationToken)
+    private static Task<Loaded<string>> GetSlotConfigJsonAsync(WebSiteSlotResource slot, CancellationToken cancellationToken)
     {
-        try
+        return SlotConfiguration.CaptureAsync(async () =>
         {
             // the SDK exposes only the sync variant - it runs off the UI thread here
             WebSiteSlotConfigResource config = await Task.Run(() => slot.GetWebSiteSlotConfig(), cancellationToken).ConfigureAwait(false);
 
-            string json = config.HasData && config.Data is not null
+            return config.HasData && config.Data is not null
                 ? JToken.FromObject(config.Data).ToString(Newtonsoft.Json.Formatting.Indented)
                 : null;
-
-            return Loaded<string>.Ok(json);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            return Loaded<string>.Fail(LoadFailure.Describe(ex));
-        }
+        });
     }
 
     private static async Task<string> GetSlotConfigJsonOrThrowAsync(WebSiteSlotResource slot, CancellationToken cancellationToken)
