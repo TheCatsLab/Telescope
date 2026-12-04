@@ -104,6 +104,7 @@
     <Compile Include="Core\Settings\FilterSettings.cs" />
     <Compile Include="Core\Settings\SettingBase.cs" />
     <Compile Include="Core\Settings\WindowSizeSettings.cs" />
+    <Compile Include="Core\Utils\DetailsPaneState.cs" />
     <Compile Include="Core\Utils\InfoBarService.cs" />
     <Compile Include="Core\Utils\LruCache.cs" />
     <Compile Include="Core\Utils\RetryableLoad.cs" />

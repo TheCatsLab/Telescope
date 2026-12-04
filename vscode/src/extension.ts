@@ -22,6 +22,14 @@ export function activate(context: vscode.ExtensionContext): void {
     const search = new SearchController(service, provider, treeView, context.extensionUri, context.globalState);
     DetailsPanel.setReloader((node) => reloadResourceDetails(service, node));
 
+    // an open details panel follows the tree selection; selecting a row does not open one
+    context.subscriptions.push(treeView.onDidChangeSelection((event) => {
+        const node = event.selection.find(isActableNode);
+        if (node) {
+            DetailsPanel.showSelection(node, provider.activeFilter, context.extensionUri);
+        }
+    }));
+
     // the app-settings cache retention; "do not store" (0, the default) keeps the secrets out of the memory
     const applyAppSettingsRetention = () => {
         service.applyAppSettingsRetention(
