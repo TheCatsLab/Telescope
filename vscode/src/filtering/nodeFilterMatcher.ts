@@ -1,6 +1,7 @@
-import { FilterBy, FilterByOptions, hasFlag } from "./filterBy";
+import { FilterBy, type FilterByValue, hasFlag } from "./filterBy";
 import { NodeFilter } from "./nodeFilter";
 import { NodeFilterResult } from "./nodeFilterResult";
+import { countRegexMatches } from "./safeRegex";
 
 /**
  * Calculates how many times a NodeFilter matches a resource data snapshot.
@@ -38,69 +39,91 @@ export const NodeFilterMatcher = {
             return result;
         }
 
-        const flags = filter.ignoreCase ? "gi" : "g";
         const pattern = filter.effectiveSearchText ?? "";
 
-        const countMatches = (text: string): number => {
-            const matches = text.match(new RegExp(pattern, flags));
-            return matches ? matches.length : 0;
-        };
+        // every selected field is counted by one pass. A regex pattern is compiled
+        // once for that pass (inside the worker), not once per field.
+        const fields: Array<{ by: FilterByValue; text: string }> = [];
 
-        // filter by name
         if (hasFlag(filter.filterByOptions, FilterBy.ResourceName)) {
-            const findings = countMatches(id);
-
-            if (findings > 0) {
-                result.matches.push({ by: FilterBy.ResourceName, count: findings });
-            }
+            fields.push({ by: FilterBy.ResourceName, text: id });
         }
 
-        // filter by data
         if (hasFlag(filter.filterByOptions, FilterBy.ResourceData)) {
-            const findings = countMatches(data ?? "");
-
-            if (findings > 0) {
-                result.matches.push({ by: FilterBy.ResourceData, count: findings });
-            }
+            fields.push({ by: FilterBy.ResourceData, text: data ?? "" });
         }
 
-        // filter by tag keys
+        // the newline separator prevents a match spanning two adjacent entries
         if (hasFlag(filter.filterByOptions, FilterBy.ResourceTagKeys) && tags) {
-            // the separator prevents a match spanning over two adjacent keys
-            const findings = countMatches(Object.keys(tags).join("\n"));
-
-            if (findings > 0) {
-                result.matches.push({ by: FilterBy.ResourceTagKeys, count: findings });
-            }
+            fields.push({ by: FilterBy.ResourceTagKeys, text: Object.keys(tags).join("\n") });
         }
 
-        // filter by tag values
         if (hasFlag(filter.filterByOptions, FilterBy.ResourceTagValues) && tags) {
-            const findings = countMatches(Object.values(tags).join("\n"));
-
-            if (findings > 0) {
-                result.matches.push({ by: FilterBy.ResourceTagValues, count: findings });
-            }
+            fields.push({ by: FilterBy.ResourceTagValues, text: Object.values(tags).join("\n") });
         }
 
-        // filter by environment variable keys
         if (hasFlag(filter.filterByOptions, FilterBy.ResourceEnvironmentVariableKeys) && environmentVariables) {
-            const findings = countMatches(Object.keys(environmentVariables).join("\n"));
-
-            if (findings > 0) {
-                result.matches.push({ by: FilterBy.ResourceEnvironmentVariableKeys, count: findings });
-            }
+            fields.push({ by: FilterBy.ResourceEnvironmentVariableKeys, text: Object.keys(environmentVariables).join("\n") });
         }
 
-        // filter by environment variable values
         if (hasFlag(filter.filterByOptions, FilterBy.ResourceEnvironmentVariableValues) && environmentVariables) {
-            const findings = countMatches(Object.values(environmentVariables).join("\n"));
-
-            if (findings > 0) {
-                result.matches.push({ by: FilterBy.ResourceEnvironmentVariableValues, count: findings });
-            }
+            fields.push({ by: FilterBy.ResourceEnvironmentVariableValues, text: Object.values(environmentVariables).join("\n") });
         }
+
+        const counts = filter.isRegex
+            ? this.countRegexFields(filter, pattern, fields)
+            : fields.map((field) => countLiteralOccurrences(field.text, filter.searchText ?? "", filter.ignoreCase));
+
+        fields.forEach((field, index) => {
+            const findings = counts[index] ?? 0;
+            if (findings > 0) {
+                result.matches.push({ by: field.by, count: findings });
+            }
+        });
 
         return result;
     },
+
+    /**
+     * Counts every selected field with one worker call. A timeout yields no matches
+     * and is remembered on the filter, so the rest of the pass does not block again.
+     * The regex never runs on the extension host.
+     */
+    countRegexFields(filter: NodeFilter, pattern: string, fields: ReadonlyArray<{ text: string }>): number[] {
+        if (fields.length === 0 || filter.patternTimedOut) {
+            return fields.map(() => 0);
+        }
+
+        const flags = filter.ignoreCase ? "gi" : "g";
+        const counted = countRegexMatches(pattern, flags, fields.map((field) => field.text));
+
+        if (counted === "timeout") {
+            filter.markPatternTimedOut();
+            return fields.map(() => 0);
+        }
+
+        return counted;
+    },
 };
+
+/**
+ * Counts non-overlapping occurrences of the raw text. A literal search uses this
+ * instead of a regex, so the big configuration strings are not scanned by the
+ * regexp engine on every keystroke. Same result as the escaped pattern.
+ */
+export function countLiteralOccurrences(text: string, needle: string, ignoreCase: boolean): number {
+    if (!text || !needle) {
+        return 0;
+    }
+
+    const haystack = ignoreCase ? text.toLowerCase() : text;
+    const probe = ignoreCase ? needle.toLowerCase() : needle;
+
+    let count = 0;
+    let position = haystack.indexOf(probe);
+    while (position !== -1) {
+        count++;
+        position = haystack.indexOf(probe, position + probe.length);
+    }
+    return count;
+}
