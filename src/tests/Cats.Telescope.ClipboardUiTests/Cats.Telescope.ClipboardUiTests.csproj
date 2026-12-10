@@ -13,6 +13,7 @@
          These sources are the copy path, compiled here so the menu timing can run. -->
     <Compile Include="..\..\Core\Enums\ResourceNodeType.cs" Link="ResourceNodeType.cs" />
     <Compile Include="..\..\Core\Utils\ClipboardCopy.cs" Link="ClipboardCopy.cs" />
+    <Compile Include="..\..\Core\Utils\ClipboardText.cs" Link="ClipboardText.cs" />
     <Compile Include="..\..\Core\Utils\ContextMenuRow.cs" Link="ContextMenuRow.cs" />
     <Compile Include="..\..\Core\Behaviors\ContextMenuBehavior.cs" Link="ContextMenuBehavior.cs" />
     <Compile Include="..\..\Core\Behaviors\ListRowCopy.cs" Link="ListRowCopy.cs" />

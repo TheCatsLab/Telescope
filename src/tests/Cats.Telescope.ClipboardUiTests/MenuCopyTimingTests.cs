@@ -224,9 +224,6 @@ public class MenuCopyTimingTests
     {
         Sta.Run(() =>
         {
-            if (Application.Current == null)
-                new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-
             string clipboard = null;
             var command = new RecordingCommand(parameter =>
             {
@@ -296,9 +293,6 @@ public class MenuCopyTimingTests
     {
         Sta.Run(() =>
         {
-            if (Application.Current == null)
-                new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-
             string clipboard = null;
             var command = new RecordingCommand(parameter =>
             {
@@ -372,9 +366,6 @@ public class MenuCopyTimingTests
     {
         Sta.Run(() =>
         {
-            if (Application.Current == null)
-                new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-
             var list = new ListView
             {
                 ItemsSource = new Dictionary<string, string> { ["API_TOKEN"] = "secret-value" }
@@ -411,6 +402,42 @@ public class MenuCopyTimingTests
             {
                 window.Close();
             }
+        });
+    }
+
+    [Fact]
+    public void RealClipboard_NameAndValueReplaceThePreviousCopy()
+    {
+        Sta.Run(() =>
+        {
+            Clipboard.SetText("previous-copy");
+
+            ClipboardWriteResult name = ClipboardText.TryWrite(
+                "API_TOKEN" + Environment.NewLine,
+                Clipboard.SetText,
+                ClipboardText.Attempts,
+                () => Thread.Sleep(ClipboardText.PauseMilliseconds));
+
+            Assert.True(name.Written);
+            Assert.Equal("API_TOKEN" + Environment.NewLine, Clipboard.GetText());
+
+            ClipboardWriteResult value = ClipboardText.TryWrite(
+                "secret-value" + Environment.NewLine,
+                Clipboard.SetText,
+                ClipboardText.Attempts,
+                () => Thread.Sleep(ClipboardText.PauseMilliseconds));
+
+            Assert.True(value.Written);
+            Assert.Equal("secret-value" + Environment.NewLine, Clipboard.GetText());
+            Assert.DoesNotContain("API_TOKEN", Clipboard.GetText());
+            Assert.DoesNotContain("previous-copy", Clipboard.GetText());
+
+            Clipboard.SetText("previous-copy");
+            ClipboardWriteResult skipped = ClipboardText.TryWrite(string.Empty, Clipboard.SetText, ClipboardText.Attempts, () => { });
+
+            Assert.False(skipped.Written);
+            Assert.Null(skipped.Error);
+            Assert.Equal("previous-copy", Clipboard.GetText());
         });
     }
 
@@ -454,7 +481,18 @@ public class MenuCopyTimingTests
 
     private static void Pump(DispatcherPriority priority)
     {
-        Dispatcher.CurrentDispatcher.Invoke(new Action(() => { }), priority);
+        // PushFrame processes the queued priority from inside the test callback.
+        // Dispatcher.Invoke at a lower priority would wait on itself.
+        var frame = new DispatcherFrame();
+        Dispatcher.CurrentDispatcher.BeginInvoke(
+            priority,
+            new DispatcherOperationCallback(delegate
+            {
+                frame.Continue = false;
+                return null;
+            }),
+            null);
+        Dispatcher.PushFrame(frame);
     }
 
     private sealed class TreeRow
@@ -500,15 +538,18 @@ public class MenuCopyTimingTests
 internal static class Sta
 {
     private static readonly object Gate = new object();
+    private static Dispatcher _dispatcher;
 
     public static void Run(Action action)
     {
-        // One Application per process. Tests take the gate, then shut that
-        // Application down before the next test creates another.
+        // Application cannot be constructed twice in one process, even after Shutdown.
+        // Every test runs on the dispatcher that created the single instance.
         lock (Gate)
         {
+            EnsureDispatcher();
+
             Exception error = null;
-            var thread = new Thread(() =>
+            _dispatcher.Invoke(() =>
             {
                 try
                 {
@@ -518,28 +559,46 @@ internal static class Sta
                 {
                     error = ex;
                 }
-                finally
-                {
-                    Application app = Application.Current;
-                    if (app != null && app.Dispatcher.CheckAccess())
-                    {
-                        app.Shutdown();
-                        Dispatcher.CurrentDispatcher.Invoke(new Action(() => { }), DispatcherPriority.ApplicationIdle);
-                    }
+            }, DispatcherPriority.Normal, CancellationToken.None, TimeSpan.FromSeconds(30));
 
-                    Dispatcher.CurrentDispatcher.InvokeShutdown();
+            if (error != null)
+                ExceptionDispatchInfo.Capture(error).Throw();
+        }
+    }
+
+    private static void EnsureDispatcher()
+    {
+        if (_dispatcher != null)
+            return;
+
+        Exception startError = null;
+        using (var ready = new ManualResetEventSlim(false))
+        {
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+                    _dispatcher = Dispatcher.CurrentDispatcher;
                 }
+                catch (Exception ex)
+                {
+                    startError = ex;
+                }
+
+                ready.Set();
+
+                if (startError == null)
+                    Dispatcher.Run();
             });
 
             thread.SetApartmentState(ApartmentState.STA);
             thread.IsBackground = true;
             thread.Start();
-
-            if (!thread.Join(TimeSpan.FromSeconds(30)))
-                throw new TimeoutException("The WPF copy test did not finish.");
-
-            if (error != null)
-                ExceptionDispatchInfo.Capture(error).Throw();
+            ready.Wait();
         }
+
+        if (startError != null)
+            ExceptionDispatchInfo.Capture(startError).Throw();
     }
 }

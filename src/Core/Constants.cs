@@ -49,6 +49,7 @@ internal static class TelescopeConstants
         public const string ResourceArmIdCopiedText = "The resource ARM ID has been copied!";
         public const string ResourceDataCopiedText = "The resource data has been copied!";
         public const string NoNodesToCopyText = "No nodes selected to copy to clipboard";
+        public const string CopyFailedText = "Could not copy to the clipboard";
     }
 
     internal static class Window
