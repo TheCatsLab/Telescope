@@ -21,6 +21,19 @@ public class ClipboardCopyTests
     }
 
     [Fact]
+    public void CapturedRowValue_IsCopiedEvenWhenTheTreeHasCheckedNodes()
+    {
+        var row = new KeyValuePair<string, string>("API_TOKEN", "secret-value");
+        Assert.True(ContextMenuRow.TryCopyParameter(row, "Value", out object parameter));
+
+        ClipboardCopyPlan plan = ClipboardCopy.Plan(parameter, new[] { AppWithHiddenSlot() }, "app", "{ }");
+
+        Assert.Equal(ClipboardCopyKind.Value, plan.Kind);
+        Assert.Equal("secret-value" + System.Environment.NewLine, plan.Text);
+        Assert.DoesNotContain("staging", plan.Text);
+    }
+
+    [Fact]
     public void MissingParameter_DoesNotCopyCheckedNodes()
     {
         ClipboardCopyPlan plan = ClipboardCopy.Plan(null, new[] { AppWithHiddenSlot() }, "app", "{ }");

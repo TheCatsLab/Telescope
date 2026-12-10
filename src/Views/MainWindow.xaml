@@ -437,15 +437,18 @@
                                                      ItemContainerStyle="{StaticResource VsContextMenuItem}"
                                                      behaviors:ContextMenuBehavior.ClearPlacementTargetOnClose="True">
                                             <MenuItem Header="Copy name"
+                                                      behaviors:ContextMenuBehavior.Member="Row"
                                                       Command="{Binding PlacementTarget.Tag.CopyNodeNameCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
-                                                      CommandParameter="{Binding}"/>
+                                                      CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                             <MenuItem Header="Copy ARM ID"
+                                                      behaviors:ContextMenuBehavior.Member="Row"
                                                       Command="{Binding PlacementTarget.Tag.CopyNodeArmIdCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
-                                                      CommandParameter="{Binding}"/>
+                                                      CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                             <Separator/>
                                             <MenuItem Header="Open in Portal"
+                                                      behaviors:ContextMenuBehavior.Member="Row"
                                                       Command="{Binding PlacementTarget.Tag.OpenResourceCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
-                                                      CommandParameter="{Binding}"/>
+                                                      CommandParameter="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                         </ContextMenu>
                                     </Setter.Value>
                                 </Setter>
@@ -826,6 +829,8 @@
                             <Grid>
                             <ListView x:Name="TagsListView"
                                       ItemsSource="{Binding SelectedNode.Tags}"
+                                      behaviors:ListRowCopy.Member="Value"
+                                      behaviors:ListRowCopy.Command="{Binding CopyToClipboardCommand}"
                                       BorderThickness="0"
                                       Margin="0,0,10,0">
                                 <ListView.ItemContainerStyle>
@@ -838,11 +843,13 @@
                                                              ItemContainerStyle="{StaticResource VsContextMenuItem}"
                                                              behaviors:ContextMenuBehavior.ClearPlacementTargetOnClose="True">
                                                     <MenuItem Header="Copy name"
+                                                              behaviors:ContextMenuBehavior.Member="Key"
                                                               Command="{Binding PlacementTarget.Tag.CopyToClipboardCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
-                                                              CommandParameter="{Binding Key}"/>
+                                                              CommandParameter="{Binding PlacementTarget.DataContext.Key, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                                     <MenuItem Header="Copy value"
+                                                              behaviors:ContextMenuBehavior.Member="Value"
                                                               Command="{Binding PlacementTarget.Tag.CopyToClipboardCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
-                                                              CommandParameter="{Binding Value}"/>
+                                                              CommandParameter="{Binding PlacementTarget.DataContext.Value, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                                 </ContextMenu>
                                             </Setter.Value>
                                         </Setter>
@@ -898,6 +905,8 @@
                             <Grid>
                             <ListView x:Name="EnvVarsListView"
                                       ItemsSource="{Binding SelectedNode.EnvironmentVariables}"
+                                      behaviors:ListRowCopy.Member="Value"
+                                      behaviors:ListRowCopy.Command="{Binding CopyToClipboardCommand}"
                                       BorderThickness="0"
                                       Margin="0,0,10,0">
                                 <ListView.ItemContainerStyle>
@@ -910,11 +919,13 @@
                                                              ItemContainerStyle="{StaticResource VsContextMenuItem}"
                                                              behaviors:ContextMenuBehavior.ClearPlacementTargetOnClose="True">
                                                     <MenuItem Header="Copy name"
+                                                              behaviors:ContextMenuBehavior.Member="Key"
                                                               Command="{Binding PlacementTarget.Tag.CopyToClipboardCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
-                                                              CommandParameter="{Binding Key}"/>
+                                                              CommandParameter="{Binding PlacementTarget.DataContext.Key, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                                     <MenuItem Header="Copy value"
+                                                              behaviors:ContextMenuBehavior.Member="Value"
                                                               Command="{Binding PlacementTarget.Tag.CopyToClipboardCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
-                                                              CommandParameter="{Binding Value}"/>
+                                                              CommandParameter="{Binding PlacementTarget.DataContext.Value, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
                                                 </ContextMenu>
                                             </Setter.Value>
                                         </Setter>
