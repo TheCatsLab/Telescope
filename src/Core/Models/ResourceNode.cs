@@ -15,7 +15,7 @@ namespace Cats.Telescope.VsExtension.Core.Models;
 /// <summary>
 /// Presents a tree node for an Azure Resource
 /// </summary>
-internal class ResourceNode : ViewModelBase
+internal class ResourceNode : ViewModelBase, IClipboardTreeNode
 {
     #region Fields
 
@@ -423,6 +423,22 @@ internal class ResourceNode : ViewModelBase
         {
             //if(Type != ResourceNodeType.LogicApp)
             //    ResourceNodes.Add(new ResourceNode("-No items-", ResourceNodeType.Empty));
+        }
+    }
+
+    /// <summary>
+    /// Child rows for a tree copy. Hidden and collapsed rows stay in this list;
+    /// <see cref="ClipboardCopy"/> decides which of them are on screen.
+    /// </summary>
+    IEnumerable<IClipboardTreeNode> IClipboardTreeNode.Children
+    {
+        get
+        {
+            if (ResourceNodes is null)
+                yield break;
+
+            foreach (ResourceNode child in ResourceNodes)
+                yield return child;
         }
     }
 

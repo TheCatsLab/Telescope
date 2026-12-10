@@ -18,7 +18,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Linq;
-using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
@@ -1087,7 +1087,9 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
     }
 
     /// <summary>
-    /// Copies a <paramref name="text"/> to the clipboard and shows the confirmation popup
+    /// Copies a <paramref name="text"/> to the clipboard and shows the confirmation popup.
+    /// Empty text is not written, so the previous clipboard contents stay, and the popup does not say the copy succeeded.
+    /// A locked clipboard is retried. If it still fails, the previous text stays and the popup says the copy failed.
     /// </summary>
     /// <param name="text">text to copy</param>
     /// <param name="target">copying target used to place the popup</param>
@@ -1098,20 +1100,41 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
 
         try
         {
-            if (!string.IsNullOrEmpty(text))
-                Clipboard.SetText(text);
-
-            CopyPopupText = popupText;
+            CopyPopupText = PopupAfterWrite(text, popupText);
             CopiedToClipboard?.Invoke(this, target);
         }
         catch (Exception ex)
         {
             ex.LogAsync().Forget();
+            CopyPopupText = TelescopeConstants.Clipboard.CopyFailedText;
+            CopiedToClipboard?.Invoke(this, target);
         }
         finally
         {
             _isCopying = false;
         }
+    }
+
+    /// <summary>
+    /// Writes <paramref name="text"/> and returns the popup string for that outcome.
+    /// </summary>
+    private string PopupAfterWrite(string text, string successText)
+    {
+        ClipboardWriteResult write = ClipboardText.TryWrite(
+            text,
+            Clipboard.SetText,
+            ClipboardText.Attempts,
+            () => Thread.Sleep(ClipboardText.PauseMilliseconds));
+
+        if (write.Error != null)
+            write.Error.LogAsync().Forget();
+
+        if (write.Written)
+            return successText;
+
+        return write.Error != null
+            ? TelescopeConstants.Clipboard.CopyFailedText
+            : TelescopeConstants.Clipboard.NoNodesToCopyText;
     }
 
     /// <summary>
@@ -1135,9 +1158,11 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
     }
 
     /// <summary>
-    /// Copies names(IDs) of all <see cref="ResourceNodes"/> having <see cref="ResourceNode.IsSelected"/> as true to clipboard
+    /// Copies either an explicit value (a resource name, configuration JSON, or one
+    /// environment variable) or the checked rows that are actually visible in the tree.
+    /// A missing parameter does not fall back to the checked rows.
     /// </summary>
-    /// <param name="obj"></param>
+    /// <param name="valueToCopy">command parameter</param>
     private void OnCopyToClipboard(object valueToCopy)
     {
         _isCopying = true;
@@ -1146,55 +1171,37 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
 
         try
         {
-            StringBuilder sb = new();
+            ClipboardCopyPlan plan = ClipboardCopy.Plan(valueToCopy, ResourceNodes, SelectedNode?.Id, SelectedNode?.Data);
+            string successText = TelescopeConstants.Clipboard.CopiedToClipboardDefaultText;
 
-            // copy the tree nodes by default
-            if (valueToCopy is null)
+            switch (plan.Kind)
             {
-                target = "tree";
-
-                foreach (ResourceNode subscription in ResourceNodes)
-                {
-                    foreach (ResourceNode node in subscription.Descendants())
-                    {
-                        if (node.IsSelected)
-                            sb.AppendLine($"[{node.Type}] {node.Id}");
-                    }
-                }
-
-                CopyPopupText = sb.Length > 0 ? TelescopeConstants.Clipboard.NodesCopiedText : TelescopeConstants.Clipboard.NoNodesToCopyText;
-            }
-            else
-            {
-                switch (valueToCopy)
-                {
-                    case "name":
-                        sb.AppendLine(SelectedNode?.Id);
-                        target = "name";
-                        CopyPopupText = TelescopeConstants.Clipboard.ResourceNameCopiedText;
-                        break;
-                    case "data":
-                        sb.AppendLine(SelectedNode?.Data);
-                        target = "data";
-                        CopyPopupText = TelescopeConstants.Clipboard.ResourceDataCopiedText;
-                        break;
-                    default:
-                        sb.AppendLine(valueToCopy?.ToString() ?? string.Empty);
-                        CopyPopupText = TelescopeConstants.Clipboard.CopiedToClipboardDefaultText;
-                        break;
-                }
+                case ClipboardCopyKind.Tree:
+                    target = "tree";
+                    successText = TelescopeConstants.Clipboard.NodesCopiedText;
+                    break;
+                case ClipboardCopyKind.Name:
+                    target = "name";
+                    successText = TelescopeConstants.Clipboard.ResourceNameCopiedText;
+                    break;
+                case ClipboardCopyKind.Data:
+                    target = "data";
+                    successText = TelescopeConstants.Clipboard.ResourceDataCopiedText;
+                    break;
             }
 
-            string textToCopy = sb.ToString();
-
-            if (!string.IsNullOrEmpty(textToCopy))
-                Clipboard.SetText(sb.ToString());
-
+            // An empty plan is not written, so the previous clipboard contents stay.
+            // Clipboard.SetText throws ExternalException when the clipboard is locked,
+            // which is common while a context menu is closing. Those attempts are retried.
+            // If every attempt fails, the popup says so instead of leaving the old text with no error.
+            CopyPopupText = PopupAfterWrite(plan.Text, successText);
             CopiedToClipboard?.Invoke(this, target);
         }
         catch (Exception ex)
         {
             ex.LogAsync().Forget();
+            CopyPopupText = TelescopeConstants.Clipboard.CopyFailedText;
+            CopiedToClipboard?.Invoke(this, target);
         }
         finally
         {

@@ -57,6 +57,7 @@
   <ItemGroup>
     <Compile Include="Core\Behaviors\BindableSelectedItemBehavior.cs" />
     <Compile Include="Core\Behaviors\ContextMenuBehavior.cs" />
+    <Compile Include="Core\Behaviors\ListRowCopy.cs" />
     <Compile Include="Core\Behaviors\TreeViewExpandingBehavior.cs" />
     <Compile Include="Core\Constants.cs" />
     <Compile Include="Core\Controls\AvalonEdit\ColorizeAvalonEdit.cs" />
@@ -104,6 +105,9 @@
     <Compile Include="Core\Settings\FilterSettings.cs" />
     <Compile Include="Core\Settings\SettingBase.cs" />
     <Compile Include="Core\Settings\WindowSizeSettings.cs" />
+    <Compile Include="Core\Utils\ClipboardCopy.cs" />
+    <Compile Include="Core\Utils\ClipboardText.cs" />
+    <Compile Include="Core\Utils\ContextMenuRow.cs" />
     <Compile Include="Core\Utils\InfoBarService.cs" />
     <Compile Include="Core\Utils\LruCache.cs" />
     <Compile Include="Core\Utils\RetryableLoad.cs" />
