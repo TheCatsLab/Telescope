@@ -74,8 +74,19 @@ public static class ClipboardCopy
     public static readonly object TreeSelection = new object();
 
     /// <summary>
+    /// Command parameter of the resource-name button in the details header.
+    /// A plain string is an environment or tag name, never this button.
+    /// </summary>
+    public static readonly object ResourceName = new object();
+
+    /// <summary>
+    /// Command parameter of the configuration-JSON button in the details header.
+    /// </summary>
+    public static readonly object ResourceData = new object();
+
+    /// <summary>
     /// Builds the clipboard text for <paramref name="parameter"/>.
-    /// An environment value is copied as itself, including when <paramref name="roots"/>
+    /// An environment name or value is copied as itself, including when <paramref name="roots"/>
     /// has checked nodes. The tree text includes a checked row only when that row
     /// is on screen: the node is visible and every ancestor is expanded.
     /// </summary>
@@ -88,18 +99,17 @@ public static class ClipboardCopy
         if (ReferenceEquals(parameter, TreeSelection))
             return new ClipboardCopyPlan(ClipboardCopyKind.Tree, FormatVisibleChecked(roots));
 
+        if (ReferenceEquals(parameter, ResourceName))
+            return new ClipboardCopyPlan(ClipboardCopyKind.Name, Line(selectedId));
+
+        if (ReferenceEquals(parameter, ResourceData))
+            return new ClipboardCopyPlan(ClipboardCopyKind.Data, Line(selectedData));
+
         if (parameter is null)
             return new ClipboardCopyPlan(ClipboardCopyKind.None, string.Empty);
 
-        switch (parameter)
-        {
-            case "name":
-                return new ClipboardCopyPlan(ClipboardCopyKind.Name, Line(selectedId));
-            case "data":
-                return new ClipboardCopyPlan(ClipboardCopyKind.Data, Line(selectedData));
-            default:
-                return new ClipboardCopyPlan(ClipboardCopyKind.Value, Line(parameter.ToString()));
-        }
+        // A variable named "name" or "data" is that word, not the header button.
+        return new ClipboardCopyPlan(ClipboardCopyKind.Value, Line(parameter.ToString()));
     }
 
     /// <summary>

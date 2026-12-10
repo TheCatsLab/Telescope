@@ -34,6 +34,40 @@ public class ClipboardCopyTests
     }
 
     [Fact]
+    public void CapturedRowName_IsCopiedEvenWhenTheTreeHasCheckedNodes()
+    {
+        var row = new KeyValuePair<string, string>("API_TOKEN", "secret-value");
+        Assert.True(ContextMenuRow.TryCopyParameter(row, "Key", out object parameter));
+
+        ClipboardCopyPlan plan = ClipboardCopy.Plan(parameter, new[] { AppWithHiddenSlot() }, "app-id", "{ }");
+
+        Assert.Equal(ClipboardCopyKind.Value, plan.Kind);
+        Assert.Equal("API_TOKEN" + System.Environment.NewLine, plan.Text);
+        Assert.DoesNotContain("secret-value", plan.Text);
+        Assert.DoesNotContain("staging", plan.Text);
+        Assert.DoesNotContain("app-id", plan.Text);
+    }
+
+    [Fact]
+    public void VariableNamedName_IsNotReplacedByTheResourceName()
+    {
+        ClipboardCopyPlan plan = ClipboardCopy.Plan("name", new[] { AppWithHiddenSlot() }, "app-id", "{ }");
+
+        Assert.Equal("name" + System.Environment.NewLine, plan.Text);
+        Assert.DoesNotContain("app-id", plan.Text);
+    }
+
+    [Fact]
+    public void ResourceNameButton_CopiesTheSelectedIdDespiteCheckedNodes()
+    {
+        ClipboardCopyPlan plan = ClipboardCopy.Plan(ClipboardCopy.ResourceName, new[] { AppWithHiddenSlot() }, "app-id", "{ }");
+
+        Assert.Equal(ClipboardCopyKind.Name, plan.Kind);
+        Assert.Equal("app-id" + System.Environment.NewLine, plan.Text);
+        Assert.DoesNotContain("staging", plan.Text);
+    }
+
+    [Fact]
     public void MissingParameter_DoesNotCopyCheckedNodes()
     {
         ClipboardCopyPlan plan = ClipboardCopy.Plan(null, new[] { AppWithHiddenSlot() }, "app", "{ }");

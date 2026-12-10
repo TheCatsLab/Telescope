@@ -54,6 +54,18 @@ public class ContextMenuRowTests
     }
 
     [Fact]
+    public void SeveralSelectedNames_AreJoinedOnePerLine()
+    {
+        object[] rows =
+        {
+            new KeyValuePair<string, string>("API_TOKEN", "secret-value"),
+            new DictionaryEntry("SLOT", "staging")
+        };
+
+        Assert.Equal("API_TOKEN" + System.Environment.NewLine + "SLOT", ContextMenuRow.JoinMembers(rows, "Key"));
+    }
+
+    [Fact]
     public void SeveralSelectedValues_AreJoinedOnePerLine()
     {
         object[] rows =

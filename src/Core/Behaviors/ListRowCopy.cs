@@ -6,15 +6,19 @@ using Cats.Telescope.VsExtension.Core.Utils;
 namespace Cats.Telescope.VsExtension.Core.Behaviors;
 
 /// <summary>
-/// Ctrl+C on a list copies <see cref="Member"/> of the selected rows.
-/// The environment and tag lists have no text selection; the value shown on
-/// screen is often the masked bullets, and the real string is on the row.
+/// Keyboard copy for a list whose rows are not selectable text.
+/// Ctrl+C copies <see cref="Member"/> (the value, including while it is masked).
+/// Ctrl+Shift+C copies <see cref="NameMember"/> (the variable or tag name).
 /// </summary>
 public static class ListRowCopy
 {
     public static readonly DependencyProperty MemberProperty =
         DependencyProperty.RegisterAttached("Member", typeof(string), typeof(ListRowCopy),
-            new PropertyMetadata(null, OnMemberChanged));
+            new PropertyMetadata(null, OnHookChanged));
+
+    public static readonly DependencyProperty NameMemberProperty =
+        DependencyProperty.RegisterAttached("NameMember", typeof(string), typeof(ListRowCopy),
+            new PropertyMetadata(null, OnHookChanged));
 
     public static readonly DependencyProperty CommandProperty =
         DependencyProperty.RegisterAttached("Command", typeof(ICommand), typeof(ListRowCopy),
@@ -30,6 +34,16 @@ public static class ListRowCopy
         return (string)element.GetValue(MemberProperty);
     }
 
+    public static void SetNameMember(DependencyObject element, string value)
+    {
+        element.SetValue(NameMemberProperty, value);
+    }
+
+    public static string GetNameMember(DependencyObject element)
+    {
+        return (string)element.GetValue(NameMemberProperty);
+    }
+
     public static void SetCommand(DependencyObject element, ICommand value)
     {
         element.SetValue(CommandProperty, value);
@@ -40,14 +54,14 @@ public static class ListRowCopy
         return (ICommand)element.GetValue(CommandProperty);
     }
 
-    private static void OnMemberChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    private static void OnHookChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         if (d is not UIElement element)
             return;
 
         element.PreviewKeyDown -= OnPreviewKeyDown;
 
-        if (e.NewValue is string)
+        if (GetMember(element) != null || GetNameMember(element) != null)
             element.PreviewKeyDown += OnPreviewKeyDown;
     }
 
@@ -59,20 +73,37 @@ public static class ListRowCopy
         if ((Keyboard.Modifiers & ModifierKeys.Alt) == ModifierKeys.Alt)
             return;
 
-        if (sender is ListBox list && TryCopy(list))
+        if (sender is not ListBox list)
+            return;
+
+        bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+        string member = shift ? GetNameMember(list) : GetMember(list);
+
+        if (TryCopyMember(list, member))
             e.Handled = true;
     }
 
     /// <summary>
-    /// Copies the selected rows through the attached command. Returns false when
-    /// there is nothing to copy, so the key is left for whoever else handles it.
+    /// Copies <see cref="Member"/> of the selected rows. Ctrl+C.
     /// </summary>
     internal static bool TryCopy(ListBox list)
+    {
+        return TryCopyMember(list, list is null ? null : GetMember(list));
+    }
+
+    /// <summary>
+    /// Copies <see cref="NameMember"/> of the selected rows. Ctrl+Shift+C.
+    /// </summary>
+    internal static bool TryCopyName(ListBox list)
+    {
+        return TryCopyMember(list, list is null ? null : GetNameMember(list));
+    }
+
+    private static bool TryCopyMember(ListBox list, string member)
     {
         if (list is null)
             return false;
 
-        string member = GetMember(list);
         ICommand command = GetCommand(list);
 
         if (command is null || string.IsNullOrEmpty(member))
