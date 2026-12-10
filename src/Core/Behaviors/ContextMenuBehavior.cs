@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Threading;
 
 namespace Cats.Telescope.VsExtension.Core.Behaviors;
 
@@ -45,6 +46,21 @@ public static class ContextMenuBehavior
         // item the style applies to. WPF stores the item it was opened for in
         // PlacementTarget and never clears it, so the shared menu rooted the last opened
         // item (and its whole subtree) for the lifetime of the tool window.
+        //
+        // Do not clear it in this handler. MenuItem.OnClickImpl closes the menu from
+        // PreviewClick, then runs the command later at DispatcherPriority.Render
+        // (InvokeClickAfterRender). Clearing PlacementTarget here drops the inherited
+        // data context first, so CommandParameter is null by the time the command
+        // runs and the environment value is gone.
+        // Render runs before Input, so the command still sees the item.
+        menu.Dispatcher.BeginInvoke(DispatcherPriority.Input, () => ReleaseSharedMenu(menu));
+    }
+
+    private static void ReleaseSharedMenu(ContextMenu menu)
+    {
+        if (menu.IsOpen)
+            return;
+
         menu.PlacementTarget = null;
         menu.DataContext = null;
     }

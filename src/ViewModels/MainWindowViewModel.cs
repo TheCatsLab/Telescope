@@ -18,7 +18,6 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Linq;
-using System.Text;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
@@ -1135,9 +1134,11 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
     }
 
     /// <summary>
-    /// Copies names(IDs) of all <see cref="ResourceNodes"/> having <see cref="ResourceNode.IsSelected"/> as true to clipboard
+    /// Copies either an explicit value (a resource name, configuration JSON, or one
+    /// environment variable) or the checked rows that are actually visible in the tree.
+    /// A missing parameter does not fall back to the checked rows.
     /// </summary>
-    /// <param name="obj"></param>
+    /// <param name="valueToCopy">command parameter</param>
     private void OnCopyToClipboard(object valueToCopy)
     {
         _isCopying = true;
@@ -1146,49 +1147,34 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
 
         try
         {
-            StringBuilder sb = new();
+            ClipboardCopyPlan plan = ClipboardCopy.Plan(valueToCopy, ResourceNodes, SelectedNode?.Id, SelectedNode?.Data);
 
-            // copy the tree nodes by default
-            if (valueToCopy is null)
+            switch (plan.Kind)
             {
-                target = "tree";
-
-                foreach (ResourceNode subscription in ResourceNodes)
-                {
-                    foreach (ResourceNode node in subscription.Descendants())
-                    {
-                        if (node.IsSelected)
-                            sb.AppendLine($"[{node.Type}] {node.Id}");
-                    }
-                }
-
-                CopyPopupText = sb.Length > 0 ? TelescopeConstants.Clipboard.NodesCopiedText : TelescopeConstants.Clipboard.NoNodesToCopyText;
-            }
-            else
-            {
-                switch (valueToCopy)
-                {
-                    case "name":
-                        sb.AppendLine(SelectedNode?.Id);
-                        target = "name";
-                        CopyPopupText = TelescopeConstants.Clipboard.ResourceNameCopiedText;
-                        break;
-                    case "data":
-                        sb.AppendLine(SelectedNode?.Data);
-                        target = "data";
-                        CopyPopupText = TelescopeConstants.Clipboard.ResourceDataCopiedText;
-                        break;
-                    default:
-                        sb.AppendLine(valueToCopy?.ToString() ?? string.Empty);
-                        CopyPopupText = TelescopeConstants.Clipboard.CopiedToClipboardDefaultText;
-                        break;
-                }
+                case ClipboardCopyKind.Tree:
+                    target = "tree";
+                    CopyPopupText = plan.Text.Length > 0
+                        ? TelescopeConstants.Clipboard.NodesCopiedText
+                        : TelescopeConstants.Clipboard.NoNodesToCopyText;
+                    break;
+                case ClipboardCopyKind.Name:
+                    target = "name";
+                    CopyPopupText = TelescopeConstants.Clipboard.ResourceNameCopiedText;
+                    break;
+                case ClipboardCopyKind.Data:
+                    target = "data";
+                    CopyPopupText = TelescopeConstants.Clipboard.ResourceDataCopiedText;
+                    break;
+                case ClipboardCopyKind.Value:
+                    CopyPopupText = TelescopeConstants.Clipboard.CopiedToClipboardDefaultText;
+                    break;
+                default:
+                    CopyPopupText = TelescopeConstants.Clipboard.NoNodesToCopyText;
+                    break;
             }
 
-            string textToCopy = sb.ToString();
-
-            if (!string.IsNullOrEmpty(textToCopy))
-                Clipboard.SetText(sb.ToString());
+            if (!string.IsNullOrEmpty(plan.Text))
+                Clipboard.SetText(plan.Text);
 
             CopiedToClipboard?.Invoke(this, target);
         }

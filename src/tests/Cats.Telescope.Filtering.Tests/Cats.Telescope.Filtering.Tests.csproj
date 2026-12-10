@@ -11,10 +11,12 @@
     <!-- The filter engine sources are shared with the main extension project to test them without any Visual Studio dependencies -->
     <Compile Include="..\..\Core\Constants.cs" Link="Core\Constants.cs" />
     <Compile Include="..\..\Core\Enums\FilterBy.cs" Link="Core\Enums\FilterBy.cs" />
+    <Compile Include="..\..\Core\Enums\ResourceNodeType.cs" Link="Core\Enums\ResourceNodeType.cs" />
     <Compile Include="..\..\Core\Extensions\EnumExtensions.cs" Link="Core\Extensions\EnumExtensions.cs" />
     <Compile Include="..\..\Core\Models\NodeFilter.cs" Link="Core\Models\NodeFilter.cs" />
     <Compile Include="..\..\Core\Models\NodeFilterMatcher.cs" Link="Core\Models\NodeFilterMatcher.cs" />
     <Compile Include="..\..\Core\Models\NodeFilterResult.cs" Link="Core\Models\NodeFilterResult.cs" />
+    <Compile Include="..\..\Core\Utils\ClipboardCopy.cs" Link="Core\Utils\ClipboardCopy.cs" />
     <Compile Include="..\..\Core\Utils\LruCache.cs" Link="Core\Utils\LruCache.cs" />
     <Compile Include="..\..\Core\Utils\RetryableLoad.cs" Link="Core\Utils\RetryableLoad.cs" />
   </ItemGroup>
