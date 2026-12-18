@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 
 import { TelescopeService, type AppResourceInfo, type SubscriptionInfo, type TenantInfo } from "../azure/telescopeService";
 import { isAuthenticated } from "../azure/auth";
-import { filterByLabels } from "../filtering/filterBy";
+import { FilterBy, filterByLabels } from "../filtering/filterBy";
 import type { NodeFilter } from "../filtering/nodeFilter";
 import { NodeFilterMatcher } from "../filtering/nodeFilterMatcher";
 import { ResourceNode, ResourceNodeType } from "../models/resourceNode";
@@ -35,6 +35,11 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
 
     // the per-filter verdicts keep the regex from re-running over the big configs on every render
     private verdictCache = new WeakMap<ResourceNode, boolean>();
+
+    // own resource-name hits. Kept apart from filterMatches: an app whose match
+    // lives in a slot copies the slot's matches onto itself, and that copy must
+    // not be read as "the app matched by name" or every sibling slot would appear.
+    private nameMatchedByOwnContent = new WeakMap<ResourceNode, boolean>();
 
     // the containers this filter has already auto-expanded via reveal
     private expandedByFilter = new WeakSet<ResourceNode>();
@@ -117,14 +122,14 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
             }
 
             if (element.children !== undefined) {
-                return element.children;
+                return this.filterNodes(element.children);
             }
 
             const children = await this.loadChildren(element);
             // refresh() bumped the generation while Azure was in flight: keep whatever
             // the newer load has published (or leave the node unloaded)
             if (element.loadGeneration !== generation) {
-                return element.children ?? [];
+                return this.filterNodes(element.children ?? []);
             }
 
             element.children = children;
@@ -138,7 +143,7 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
             }
 
             if (element && element.loadGeneration !== generation) {
-                return element.children ?? [];
+                return this.filterNodes(element.children ?? []);
             }
 
             if (!element && generation !== this.rootsGeneration) {
@@ -200,6 +205,7 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
         this.activeTreeFilter = filter;
         this.activeFilterKey = key;
         this.verdictCache = new WeakMap();
+        this.nameMatchedByOwnContent = new WeakMap();
         this.expandedByFilter = new WeakSet();
 
         if (this.roots && filter) {
@@ -245,9 +251,12 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
                     if (node.children) {
                         walk(node.children);
                     }
-                } else if (node.children?.some((slot) => (slot.filterMatches?.length ?? 0) > 0)
-                    && !this.expandedByFilter.has(node)) {
-                    // an app whose match lives in a loaded slot expands too
+                } else if (!this.expandedByFilter.has(node) && (
+                    node.children?.some((slot) => (slot.filterMatches?.length ?? 0) > 0)
+                    || this.nameMatchedByOwnContent.get(node) === true
+                )) {
+                    // an app expands when its match lives in a loaded slot, and when
+                    // the app itself matched by name so its slots (loaded or not) show
                     targets.push(node);
                 }
             }
@@ -295,10 +304,23 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
     }
 
     private computeTreeFilterVerdict(node: ResourceNode): boolean {
+        const revealed = this.revealedByNamedAncestor(node);
+
         // resources and slots match by their own content
         if (this.isResourceLeaf(node)) {
             const own = NodeFilterMatcher.matchesCount(node.id, node.data, node.tags, node.environmentVariables, this.activeTreeFilter!);
             node.filterMatches = own.matches;
+            const nameMatched = own.matches.some((match) => match.by === FilterBy.ResourceName && match.count > 0);
+            // recorded before children are visited, and before a slot's matches
+            // are copied onto this node below
+            this.nameMatchedByOwnContent.set(node, nameMatched);
+
+            // a resource-name hit shows the node and every descendant. The
+            // descendant keeps its own (often empty) match list, so the badge
+            // and the group match count do not grow by the extra rows.
+            if (nameMatched || revealed) {
+                return true;
+            }
 
             if (own.success) {
                 return true;
@@ -327,7 +349,18 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
 
         const visibleChildren = node.children.filter((child) => this.passesTreeFilter(child));
         node.visibleMatchCount = this.countVisibleMatches(visibleChildren);
-        return visibleChildren.length > 0;
+        return visibleChildren.length > 0 || revealed;
+    }
+
+    /** True when this node sits under a resource that matched on its own name. */
+    private revealedByNamedAncestor(node: ResourceNode): boolean {
+        for (let current = node.parent; current; current = current.parent) {
+            if (this.nameMatchedByOwnContent.get(current) === true) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private countVisibleMatches(visibleChildren: ResourceNode[]): number {
@@ -544,8 +577,12 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
             case ResourceNodeType.Function:
             case ResourceNodeType.WebService:
                 // expandable for the deployment slots; an app without slots just shows no children.
-                // Under the filter an app expands when its match lives in a loaded slot
-                if (this.activeTreeFilter && element.children?.some((slot) => (slot.filterMatches?.length ?? 0) > 0)) {
+                // Under the filter an app expands when its match lives in a loaded slot,
+                // and when the app itself matched by name so the slots are on screen.
+                if (this.activeTreeFilter && (
+                    this.nameMatchedByOwnContent.get(element) === true
+                    || element.children?.some((slot) => (slot.filterMatches?.length ?? 0) > 0)
+                )) {
                     return vscode.TreeItemCollapsibleState.Expanded;
                 }
                 return vscode.TreeItemCollapsibleState.Collapsed;
