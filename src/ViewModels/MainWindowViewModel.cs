@@ -771,61 +771,58 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         if (root is null)
             return false;
 
-        // leaf node - the precalculated match result decides;
-        // leaves with children(apps with slots) stay visible when any of their children matches
-        if (!root.IsContainerNode)
+        return TreeFilterVisibility.Apply(new ResourceFilterNode(root, hasQuery, matches), hasQuery);
+    }
+
+    /// <summary>
+    /// Adapts a <see cref="ResourceNode"/> to the filter visibility walk.
+    /// Each node keeps the match counts that were computed for it: a child shown
+    /// because its parent matched by name is not given the parent's counts.
+    /// </summary>
+    private sealed class ResourceFilterNode : IFilterTreeNode
+    {
+        private readonly ResourceNode _node;
+        private readonly List<IFilterTreeNode> _children;
+
+        public ResourceFilterNode(ResourceNode node, bool hasQuery, Dictionary<ResourceNode, NodeFilterResult> matches)
         {
-            // nodes loaded after the snapshot are not in the dictionary - they are treated as non-matching
-            if (hasQuery && matches.TryGetValue(root, out NodeFilterResult result))
-                root.FilterMatches.Apply(result);
+            _node = node;
+            IsContainer = node.IsContainerNode;
+
+            // Containers never wear a match badge. A resource loaded after the
+            // snapshot is missing from the dictionary and counts as no match.
+            if (!IsContainer && hasQuery && matches.TryGetValue(node, out NodeFilterResult result))
+                node.FilterMatches.Apply(result);
             else
-                root.FilterMatches.Apply(null);
+                node.FilterMatches.Apply(null);
 
-            bool childrenVisible = false;
+            SelfMatched = node.FilterMatches.Matches;
+            NameMatched = node.FilterMatches.ByNameCount > 0;
 
-            if (root.ResourceNodes?.Any() == true)
+            _children = new List<IFilterTreeNode>();
+
+            if (node.ResourceNodes != null)
             {
-                foreach (ResourceNode child in root.ResourceNodes)
-                {
-                    if (ApplyFilterResults(child, hasQuery, matches) && !childrenVisible)
-                        childrenVisible = true;
-                }
-            }
-
-            root.IsVisible = !hasQuery || root.FilterMatches.Matches || childrenVisible;
-
-            // reveal the branch leading to a matched child
-            if (hasQuery && childrenVisible)
-                root.IsExpanded = true;
-
-            return root.IsVisible;
-        }
-
-        // container - it follows its children
-        bool hasVisibleItems = false;
-
-        if (root.ResourceNodes?.Any() == true)
-        {
-            foreach (ResourceNode node in root.ResourceNodes)
-            {
-                if (ApplyFilterResults(node, hasQuery, matches) && !hasVisibleItems)
-                    hasVisibleItems = true;
+                foreach (ResourceNode child in node.ResourceNodes)
+                    _children.Add(new ResourceFilterNode(child, hasQuery, matches));
             }
         }
 
-        root.FilterMatches.Apply(null);
+        public bool IsContainer { get; }
 
-        if (hasQuery)
-        {
-            // expand and show the node if it contains matching nodes
-            root.IsExpanded = root.IsVisible = hasVisibleItems;
-        }
-        else
-        {
-            root.IsExpanded = root.IsVisible = root.ResourceNodes?.Any() == true;
-        }
+        public bool SelfMatched { get; }
 
-        return hasVisibleItems;
+        public bool NameMatched { get; }
+
+        public IReadOnlyList<IFilterTreeNode> FilterChildren => _children;
+
+        public void ApplyFilterVisibility(bool isVisible, bool isExpanded)
+        {
+            _node.IsVisible = isVisible;
+
+            if (_node.IsContainerNode || isExpanded)
+                _node.IsExpanded = isExpanded;
+        }
     }
 
     /// <summary>
@@ -1340,7 +1337,9 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
 
     /// <summary>
     /// Counts the app nodes of the tree: how many there are in total and
-    /// how many of them are currently visible(the filter is applied)
+    /// how many matched the query themselves. Nodes shown only because a parent
+    /// matched by name, and parents shown only as the path to a match, are not
+    /// matches. The tree badge uses the same own-match counts.
     /// </summary>
     /// <returns>the total and the matched app counts</returns>
     private (int Total, int Matched) CountTreeApps()
@@ -1357,7 +1356,7 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
 
                 totalApps++;
 
-                if (node.IsVisible)
+                if (TreeFilterVisibility.CountsAsMatch(node.IsVisible, node.FilterMatches.Matches))
                     matchedApps++;
             }
         }
