@@ -49,3 +49,5 @@ jobs:
       # not reference Visual Studio assemblies.
       - name: Test Cats.Telescope.Filtering.Tests
         run: dotnet test src/tests/Cats.Telescope.Filtering.Tests/Cats.Telescope.Filtering.Tests.csproj --configuration Release
+      - name: Test clipboard menu timing
+        run: dotnet test src/tests/Cats.Telescope.ClipboardUiTests/Cats.Telescope.ClipboardUiTests.csproj --configuration Release
