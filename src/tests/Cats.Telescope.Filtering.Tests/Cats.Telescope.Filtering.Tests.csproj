@@ -20,6 +20,7 @@
     <Compile Include="..\..\Core\Utils\ClipboardText.cs" Link="Core\Utils\ClipboardText.cs" />
     <Compile Include="..\..\Core\Utils\ContextMenuRow.cs" Link="Core\Utils\ContextMenuRow.cs" />
     <Compile Include="..\..\Core\Utils\DetailsPaneState.cs" Link="Core\Utils\DetailsPaneState.cs" />
+    <Compile Include="..\..\Core\Utils\HighlightPaintQueue.cs" Link="Core\Utils\HighlightPaintQueue.cs" />
     <Compile Include="..\..\Core\Utils\LoadFailure.cs" Link="Core\Utils\LoadFailure.cs" />
     <Compile Include="..\..\Core\Utils\LruCache.cs" Link="Core\Utils\LruCache.cs" />
     <Compile Include="..\..\Core\Utils\RetryableLoad.cs" Link="Core\Utils\RetryableLoad.cs" />
