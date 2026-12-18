@@ -138,17 +138,40 @@ internal class HighlightableTextBlock
 
     private static void OnInternalTextChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-        var textblock = d as TextBlock;
+        if (d is not TextBlock textblock)
+            return;
 
         // mutating the inlines raises a derived Text change, which for the self-binding
         // comes right back here - re-entering Highlight mid-mutation corrupts the inline
         // collection(the IsBusy guard below is exactly what the old descriptor-based
-        // handler existed for; #30 removed the handler but not the need for the guard)
-        if (textblock != null && !GetIsBusy(textblock))
+        // handler existed for; #30 removed the handler but not the need for the guard).
+        // a change that is not the text we are painting is a newer source value: it used
+        // to be dropped, so the header kept the previous resource's name
+        if (GetIsBusy(textblock))
         {
-            textblock.Text = e.NewValue as string;
-            Highlight(textblock);
+            if (!string.Equals(e.NewValue as string, GetPaintingText(textblock), StringComparison.Ordinal))
+                SetRefreshQueued(textblock, true);
+
+            return;
         }
+
+        ApplyInternalText(textblock, e.NewValue as string);
+    }
+
+    /// <summary>
+    /// Shows <paramref name="text"/> and, when highlighting is on, paints it.
+    /// When highlighting is off, any inlines left from an earlier name are removed
+    /// so the block cannot keep displaying the previous resource.
+    /// </summary>
+    private static void ApplyInternalText(TextBlock textblock, string text)
+    {
+        if (textblock.Inlines.Count > 0 || !string.Equals(textblock.Text, text, StringComparison.Ordinal))
+            textblock.Text = text;
+
+        if (GetActive(textblock))
+            Highlight(textblock);
+        else
+            ClearHighlight(textblock);
     }
 
     #endregion
@@ -168,6 +191,47 @@ internal class HighlightableTextBlock
     // Using a DependencyProperty as the backing store for IsBusy.  This enables animation, styling, binding, etc...
     private static readonly DependencyProperty IsBusyProperty =
         DependencyProperty.RegisterAttached("IsBusy", typeof(bool), typeof(HighlightableTextBlock), new PropertyMetadata(false));
+
+    private static string GetPaintingText(DependencyObject obj)
+    {
+        return (string)obj.GetValue(PaintingTextProperty);
+    }
+
+    private static void SetPaintingText(DependencyObject obj, string value)
+    {
+        obj.SetValue(PaintingTextProperty, value);
+    }
+
+    private static readonly DependencyProperty PaintingTextProperty =
+        DependencyProperty.RegisterAttached("PaintingText", typeof(string), typeof(HighlightableTextBlock), new PropertyMetadata(null));
+
+    private static bool GetRefreshQueued(DependencyObject obj)
+    {
+        return (bool)obj.GetValue(RefreshQueuedProperty);
+    }
+
+    private static void SetRefreshQueued(DependencyObject obj, bool value)
+    {
+        obj.SetValue(RefreshQueuedProperty, value);
+    }
+
+    private static readonly DependencyProperty RefreshQueuedProperty =
+        DependencyProperty.RegisterAttached("RefreshQueued", typeof(bool), typeof(HighlightableTextBlock), new PropertyMetadata(false));
+
+    /// <summary>
+    /// Leaves the busy state and applies a source value that arrived while the inlines were being built.
+    /// </summary>
+    private static void FinishBusy(TextBlock textblock)
+    {
+        SetIsBusy(textblock, false);
+        SetPaintingText(textblock, null);
+
+        if (!GetRefreshQueued(textblock))
+            return;
+
+        SetRefreshQueued(textblock, false);
+        ApplyInternalText(textblock, GetInternalText(textblock));
+    }
 
     #endregion
 
@@ -225,12 +289,16 @@ internal class HighlightableTextBlock
 
     private static void Highlight(TextBlock textblock)
     {
-        bool isActive = GetActive(textblock);
-
-        if(!isActive)
+        if (textblock == null)
             return;
 
-        if (textblock == null) return;
+        // an inactive block must drop inlines from a previous name; returning here
+        // used to leave that name on screen after the binding had already moved on
+        if (!GetActive(textblock))
+        {
+            ClearHighlight(textblock);
+            return;
+        }
 
         string text = textblock.Text;
 
@@ -259,6 +327,7 @@ internal class HighlightableTextBlock
         if (!string.IsNullOrEmpty(text))
         {
             SetIsBusy(textblock, true);
+            SetPaintingText(textblock, text);
 
             var toHighlight = GetHightlightText(textblock);
 
@@ -285,14 +354,14 @@ internal class HighlightableTextBlock
                 {
                     textblock.Inlines.Clear();
                     textblock.SetCurrentValue(TextBlock.TextProperty, text);
-                    SetIsBusy(textblock, false);
+                    FinishBusy(textblock);
                     return;
                 }
                 catch (ArgumentException)
                 {
                     textblock.Inlines.Clear();
                     textblock.SetCurrentValue(TextBlock.TextProperty, text);
-                    SetIsBusy(textblock, false);
+                    FinishBusy(textblock);
                     return;
                 }
 
@@ -340,17 +409,25 @@ internal class HighlightableTextBlock
                 textblock.SetCurrentValue(TextBlock.TextProperty, text);
             }
 
-            SetIsBusy(textblock, false);
+            FinishBusy(textblock);
         }
     }
 
     private static void ClearHighlight(TextBlock textBlock)
     {
-        string text = textBlock.Text;
+        if (textBlock == null)
+            return;
 
+        // prefer the bound source over Text, which still reads as the previous
+        // resource while its inlines are on screen
+        string text = GetInternalText(textBlock);
+        if (string.IsNullOrEmpty(text))
+            text = textBlock.Text;
 
         textBlock.Inlines.Clear();
-        textBlock.SetCurrentValue(TextBlock.TextProperty, text);
+
+        if (!string.Equals(textBlock.Text, text, StringComparison.Ordinal))
+            textBlock.SetCurrentValue(TextBlock.TextProperty, text);
     }
 
     #endregion

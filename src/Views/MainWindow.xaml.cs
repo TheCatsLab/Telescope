@@ -225,6 +225,7 @@ public partial class MainWindowControl : UserControl, IDisposable
         if (e.PropertyName is nameof(MainWindowViewModel.SearchText)
             or nameof(MainWindowViewModel.IsCaseSensitive)
             or nameof(MainWindowViewModel.UseRegex)
+            or nameof(MainWindowViewModel.SelectedFilterOptions)
             or nameof(MainWindowViewModel.SelectedNode))
         {
             ScheduleSearchMatchRefresh();
@@ -266,6 +267,15 @@ public partial class MainWindowControl : UserControl, IDisposable
             return;
         }
 
+        // the configuration badge is the data-scope count; painting hits while that
+        // scope is off puts the matches in the tab whose badge says zero
+        if (!SearchScopeHighlights.Configuration(viewModel.SelectedFilterOptions))
+        {
+            InvalidateMarksCache();
+            ClearDocumentMatchVisuals();
+            return;
+        }
+
         string pattern = GetSearchPattern(viewModel, out System.Text.RegularExpressions.RegexOptions regexOptions);
 
         if (IsMarksCacheValid(document, pattern, regexOptions))
@@ -300,15 +310,33 @@ public partial class MainWindowControl : UserControl, IDisposable
             return;
         }
 
+        bool highlightConfiguration = SearchScopeHighlights.Configuration(viewModel.SelectedFilterOptions);
+        bool highlightLists = SearchScopeHighlights.Tags(viewModel.SelectedFilterOptions)
+            || SearchScopeHighlights.EnvironmentVariables(viewModel.SelectedFilterOptions);
+
         ICSharpCode.AvalonEdit.Document.TextDocument document = ConfigurationTextEditor?.Document;
         string pattern = GetSearchPattern(viewModel, out System.Text.RegularExpressions.RegexOptions regexOptions);
 
-        if (document is null || !IsMarksCacheValid(document, pattern, regexOptions))
+        if (!highlightConfiguration)
+        {
+            InvalidateMarksCache();
             ClearDocumentMatchVisuals();
+        }
+        else if (document is null || !IsMarksCacheValid(document, pattern, regexOptions))
+        {
+            ClearDocumentMatchVisuals();
+        }
 
         TagMatchMarksCanvas.Children.Clear();
         EnvMatchMarksCanvas.Children.Clear();
-        ScheduleMatchScan(includeLists: true);
+
+        if (!highlightConfiguration && !highlightLists)
+        {
+            CancelPendingMatchScan();
+            return;
+        }
+
+        ScheduleMatchScan(includeLists: highlightLists);
     }
 
     /// <summary>
@@ -366,11 +394,37 @@ public partial class MainWindowControl : UserControl, IDisposable
         MainWindowViewModel viewModel = ViewModel;
         ICSharpCode.AvalonEdit.Document.TextDocument document = ConfigurationTextEditor?.Document;
 
-        if (viewModel is null || document is null || string.IsNullOrEmpty(viewModel.SearchText))
+        if (viewModel is null || string.IsNullOrEmpty(viewModel.SearchText))
         {
             InvalidateMarksCache();
             ClearDocumentMatchVisuals();
             viewModel?.SetMatchMarksPatternTimedOut(false);
+            return;
+        }
+
+        // configuration highlighting follows the data scope. The list strips still refresh,
+        // because an environment-only search has a zero configuration badge and a non-zero env badge
+        if (!SearchScopeHighlights.Configuration(viewModel.SelectedFilterOptions))
+        {
+            InvalidateMarksCache();
+            ClearDocumentMatchVisuals();
+
+            if (includeLists && generation == _matchScanGeneration)
+            {
+                bool listOnlyTimedOut = await RefreshTagMatchMarksAsync(() => generation == _matchScanGeneration && !_isDisposed);
+                listOnlyTimedOut |= await RefreshEnvMatchMarksAsync(() => generation == _matchScanGeneration && !_isDisposed);
+
+                if (generation == _matchScanGeneration)
+                    ViewModel?.SetMatchMarksPatternTimedOut(listOnlyTimedOut);
+            }
+
+            return;
+        }
+
+        if (document is null)
+        {
+            InvalidateMarksCache();
+            ClearDocumentMatchVisuals();
             return;
         }
 
@@ -602,7 +656,19 @@ public partial class MainWindowControl : UserControl, IDisposable
     /// </summary>
     private Task<bool> RefreshTagMatchMarksAsync(Func<bool> stillCurrent = null)
     {
-        return RefreshListMatchMarksAsync(TagMatchMarksCanvas, TagsListView, ViewModel?.SelectedNode?.Tags, stillCurrent);
+        if (ViewModel == null || !SearchScopeHighlights.Tags(ViewModel.SelectedFilterOptions))
+        {
+            TagMatchMarksCanvas.Children.Clear();
+            return Task.FromResult(false);
+        }
+
+        return RefreshListMatchMarksAsync(
+            TagMatchMarksCanvas,
+            TagsListView,
+            ViewModel.SelectedNode?.Tags,
+            SearchScopeHighlights.TagKeys(ViewModel.SelectedFilterOptions),
+            SearchScopeHighlights.TagValues(ViewModel.SelectedFilterOptions),
+            stillCurrent);
     }
 
     /// <summary>
@@ -611,7 +677,19 @@ public partial class MainWindowControl : UserControl, IDisposable
     /// </summary>
     private Task<bool> RefreshEnvMatchMarksAsync(Func<bool> stillCurrent = null)
     {
-        return RefreshListMatchMarksAsync(EnvMatchMarksCanvas, EnvVarsListView, ViewModel?.SelectedNode?.EnvironmentVariables, stillCurrent);
+        if (ViewModel == null || !SearchScopeHighlights.EnvironmentVariables(ViewModel.SelectedFilterOptions))
+        {
+            EnvMatchMarksCanvas.Children.Clear();
+            return Task.FromResult(false);
+        }
+
+        return RefreshListMatchMarksAsync(
+            EnvMatchMarksCanvas,
+            EnvVarsListView,
+            ViewModel.SelectedNode?.EnvironmentVariables,
+            SearchScopeHighlights.EnvironmentKeys(ViewModel.SelectedFilterOptions),
+            SearchScopeHighlights.EnvironmentValues(ViewModel.SelectedFilterOptions),
+            stillCurrent);
     }
 
     /// <summary>
@@ -619,18 +697,19 @@ public partial class MainWindowControl : UserControl, IDisposable
     /// the marks are positioned by the item index, clicking a mark scrolls the list to the matching item.
     /// The regex runs off the UI thread. Returns true when the pattern exceeded its match timeout.
     /// </summary>
-    private async Task<bool> RefreshListMatchMarksAsync(Canvas canvas, System.Windows.Controls.ListBox list, System.Collections.Generic.IEnumerable<System.Collections.Generic.KeyValuePair<string, string>> items, Func<bool> stillCurrent)
+    private async Task<bool> RefreshListMatchMarksAsync(Canvas canvas, System.Windows.Controls.ListBox list, System.Collections.Generic.IEnumerable<System.Collections.Generic.KeyValuePair<string, string>> items, bool includeKeys, bool includeValues, Func<bool> stillCurrent)
     {
         canvas.Children.Clear();
 
         MainWindowViewModel viewModel = ViewModel;
 
-        if (viewModel is null || items is null || string.IsNullOrEmpty(viewModel.SearchText))
+        if (viewModel is null || items is null || string.IsNullOrEmpty(viewModel.SearchText) || (!includeKeys && !includeValues))
             return false;
 
         string pattern = GetSearchPattern(viewModel, out System.Text.RegularExpressions.RegexOptions regexOptions);
 
-        // the items are concatenated with newlines - the same way the filter matcher sees them
+        // keys and values are concatenated separately, the same way the filter matcher
+        // counts them, and only the sides that are in scope are included
         System.Text.StringBuilder text = new();
         var ranges = new System.Collections.Generic.List<(int itemIndex, int start, int end)>();
 
@@ -641,17 +720,23 @@ public partial class MainWindowControl : UserControl, IDisposable
         {
             int start = position;
 
-            text.Append(item.Key ?? string.Empty);
-            position += item.Key?.Length ?? 0;
-            text.Append('\n');
-            position++;
-            text.Append(item.Value ?? string.Empty);
-            position += item.Value?.Length ?? 0;
+            if (includeKeys)
+            {
+                text.Append(item.Key ?? string.Empty);
+                position += item.Key?.Length ?? 0;
+                text.Append('\n');
+                position++;
+            }
+
+            if (includeValues)
+            {
+                text.Append(item.Value ?? string.Empty);
+                position += item.Value?.Length ?? 0;
+                text.Append('\n');
+                position++;
+            }
 
             ranges.Add((itemIndex, start, position));
-
-            text.Append('\n');
-            position++;
             itemIndex++;
         }
 

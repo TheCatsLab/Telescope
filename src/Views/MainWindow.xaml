@@ -429,6 +429,8 @@
                                 <Setter Property="VirtualizingPanel.CacheLength" Value="1,1"/>
                                 <Setter Property="VirtualizingPanel.CacheLengthUnit" Value="Page"/>
                                 <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}"/>
+                                <!-- the current row follows the view-model selection, including after a container is regenerated -->
+                                <Setter Property="IsSelected" Value="{Binding IsCurrent, Mode=TwoWay}"/>
                                 <!-- relay the window view model to the context menu, which lives outside the visual tree -->
                                 <Setter Property="Tag" Value="{Binding DataContext, RelativeSource={RelativeSource AncestorType=UserControl}}"/>
                                 <Setter Property="ContextMenu">
@@ -772,7 +774,7 @@
                                 toolkit:Themes.UseVsTheme="True"
                                 Visibility="{Binding SelectedNode, Converter={StaticResource NullToCollapsedConverter}, FallbackValue=Collapsed}">
                         <TabItem toolkit:Themes.UseVsTheme="True"
-                                 Visibility="{Binding SelectedNode.Data, Converter={StaticResource NullToCollapsedConverter}}">
+                                 Visibility="{Binding SelectedNode.IsConfigurationPaneVisible, Converter={StaticResource BoolToVisibilityConverter}}">
 
                             <TabItem.Header>
                                 <StackPanel Orientation="Horizontal">
@@ -784,34 +786,58 @@
                             </TabItem.Header>
                             
                                 <Grid>
-                                    <avalonEdit:TextEditor
-                                        x:Name="ConfigurationTextEditor"
-                                        toolkit:Themes.UseVsTheme="True"
-                                        Margin="0,0,10,0"
-                                        Document="{Binding SelectedNode.Data, FallbackValue={x:Null}, Converter={StaticResource JsonToDocumentConverter}, Mode=OneWay, UpdateSourceTrigger=PropertyChanged}"
-                                        IsReadOnly="True"
-                                        HorizontalScrollBarVisibility="Auto"
-                                        VerticalScrollBarVisibility="Auto"
-                                        SyntaxHighlighting="{Binding HighlightingDefinition, Mode=OneWay, UpdateSourceTrigger=PropertyChanged}">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="*"/>
+                                    </Grid.RowDefinitions>
 
-                                        <avalonEdit:TextEditor.ContextMenu>
-                                            <ContextMenu>
-                                                <MenuItem Command="Copy" Header="Copy">
-                                                    <!--MenuItem.Icon>
-                                                        <Image Source="/Edi;component/Images/App/Edit_Copy32.png" Height="16"/>
-                                                    </MenuItem.Icon-->
-                                                </MenuItem>
-                                            </ContextMenu>
-                                        </avalonEdit:TextEditor.ContextMenu>
-                                    </avalonEdit:TextEditor>
+                                    <StackPanel Orientation="Horizontal"
+                                                Margin="0,0,10,8"
+                                                Visibility="{Binding SelectedNode.ConfigurationError, Converter={StaticResource NullToCollapsedConverter}}">
+                                        <TextBlock Text="{Binding SelectedNode.ConfigurationError}"
+                                                   FontStyle="Italic"
+                                                   Opacity="0.85"
+                                                   VerticalAlignment="Center"
+                                                   TextWrapping="Wrap"/>
+                                        <TextBlock Margin="10,0,0,0" VerticalAlignment="Center">
+                                            <Hyperlink Focusable="True"
+                                                       Command="{Binding SelectedNode.RetryDetailsCommand}">
+                                                <Run Text="Retry"/>
+                                            </Hyperlink>
+                                        </TextBlock>
+                                    </StackPanel>
 
-                                    <!-- match marks: the vertical positions of the search hits in the document -->
-                                    <Canvas x:Name="MatchMarksCanvas"
-                                            Width="6"
-                                            HorizontalAlignment="Right"
-                                            VerticalAlignment="Stretch"
-                                            Margin="0,0,2,0"
-                                            Background="Transparent"/>
+                                    <Grid Grid.Row="1"
+                                          Visibility="{Binding SelectedNode.Data, Converter={StaticResource NullToCollapsedConverter}}">
+                                        <avalonEdit:TextEditor
+                                            x:Name="ConfigurationTextEditor"
+                                            toolkit:Themes.UseVsTheme="True"
+                                            Margin="0,0,10,0"
+                                            Document="{Binding SelectedNode.Data, FallbackValue={x:Null}, Converter={StaticResource JsonToDocumentConverter}, Mode=OneWay, UpdateSourceTrigger=PropertyChanged}"
+                                            IsReadOnly="True"
+                                            HorizontalScrollBarVisibility="Auto"
+                                            VerticalScrollBarVisibility="Auto"
+                                            SyntaxHighlighting="{Binding HighlightingDefinition, Mode=OneWay, UpdateSourceTrigger=PropertyChanged}">
+
+                                            <avalonEdit:TextEditor.ContextMenu>
+                                                <ContextMenu>
+                                                    <MenuItem Command="Copy" Header="Copy">
+                                                        <!--MenuItem.Icon>
+                                                            <Image Source="/Edi;component/Images/App/Edit_Copy32.png" Height="16"/>
+                                                        </MenuItem.Icon-->
+                                                    </MenuItem>
+                                                </ContextMenu>
+                                            </avalonEdit:TextEditor.ContextMenu>
+                                        </avalonEdit:TextEditor>
+
+                                        <!-- match marks: the vertical positions of the search hits in the document -->
+                                        <Canvas x:Name="MatchMarksCanvas"
+                                                Width="6"
+                                                HorizontalAlignment="Right"
+                                                VerticalAlignment="Stretch"
+                                                Margin="0,0,2,0"
+                                                Background="Transparent"/>
+                                    </Grid>
                                 </Grid>
                             
                         </TabItem>
@@ -889,7 +915,7 @@
                             </Grid>
                         </TabItem>
                         <TabItem toolkit:Themes.UseVsTheme="True"
-                                 Visibility="{Binding SelectedNode.EnvironmentVariables, Converter={StaticResource NullToCollapsedConverter}}">
+                                 Visibility="{Binding SelectedNode.IsEnvironmentVariablesPaneVisible, Converter={StaticResource BoolToVisibilityConverter}}">
                             <TabItem.Header>
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock Text="Environment Variables" />
@@ -899,11 +925,35 @@
                                     <ToggleButton Content="Show values"
                                                   Style="{StaticResource ScopeChip}"
                                                   Margin="8,0,0,0"
-                                                  IsChecked="{Binding ShowEnvironmentVariableValues, Mode=TwoWay}"/>
+                                                  IsChecked="{Binding ShowEnvironmentVariableValues, Mode=TwoWay}"
+                                                  Visibility="{Binding SelectedNode.EnvironmentVariables, Converter={StaticResource NullToCollapsedConverter}}"/>
                                 </StackPanel>
                             </TabItem.Header>
 
                             <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+
+                            <StackPanel Orientation="Horizontal"
+                                        Margin="0,0,10,8"
+                                        Visibility="{Binding SelectedNode.EnvironmentVariablesError, Converter={StaticResource NullToCollapsedConverter}}">
+                                <TextBlock Text="{Binding SelectedNode.EnvironmentVariablesError}"
+                                           FontStyle="Italic"
+                                           Opacity="0.85"
+                                           VerticalAlignment="Center"
+                                           TextWrapping="Wrap"/>
+                                <TextBlock Margin="10,0,0,0" VerticalAlignment="Center">
+                                    <Hyperlink Focusable="True"
+                                               Command="{Binding SelectedNode.RetryDetailsCommand}">
+                                        <Run Text="Retry"/>
+                                    </Hyperlink>
+                                </TextBlock>
+                            </StackPanel>
+
+                            <Grid Grid.Row="1"
+                                  Visibility="{Binding SelectedNode.EnvironmentVariables, Converter={StaticResource NullToCollapsedConverter}}">
                             <ListView x:Name="EnvVarsListView"
                                       ItemsSource="{Binding SelectedNode.EnvironmentVariables}"
                                       behaviors:ListRowCopy.Member="Value"
@@ -974,6 +1024,7 @@
                                           VerticalAlignment="Stretch"
                                           Margin="0,0,2,0"
                                           Background="Transparent"/>
+                            </Grid>
                             </Grid>
                         </TabItem>
                     </TabControl>
