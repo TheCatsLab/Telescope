@@ -723,26 +723,35 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
 
-                        <StackPanel Orientation="Horizontal"
-                                Margin="5">
-                            <Image Source="{Binding SelectedNode.Type, Converter={StaticResource NodeTypeToSvgImageConverter}}"
-                                        Height="25"
-                                        Margin="3"
-                                        Stretch="Uniform"/>
-                            <TextBlock Text="{Binding SelectedNode.Id}"
+                        <!-- UseVsTheme sets dialog text, which stays dark on this tool window
+                             in the dark theme. The tree row and the copy icon use the tool-window brush. -->
+                        <Grid Margin="5">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Image Grid.Column="0"
+                                   Source="{Binding SelectedNode.Type, Converter={StaticResource NodeTypeToSvgImageConverter}}"
+                                   Width="25"
+                                   Height="25"
+                                   Margin="3"
+                                   Stretch="Uniform"/>
+                            <TextBlock Grid.Column="1"
+                                   Text="{Binding SelectedNode.Id}"
                                    VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis"
+                                   Foreground="{DynamicResource {x:Static vsshell:VsBrushes.ToolWindowTextKey}}"
                                    FontSize="{StaticResource TitleFontSize}"
                                    controls:HighlightableTextBlock.Active="{Binding SelectedFilterOptions, Converter={StaticResource EnumToBoolConverter}, ConverterParameter='ResourceName'}"
                                    controls:HighlightableTextBlock.HighlightBrush="{StaticResource HighlightBrush}"
                                    controls:HighlightableTextBlock.HighlightTextBrush="{StaticResource HighlightTextBrush}"
                                    controls:HighlightableTextBlock.HightlightText="{Binding SearchText}"
-                                   Margin="2,0,0,0"/>
-
-                            
-                        </StackPanel>
+                                   Margin="2,0,8,0"/>
+                        </Grid>
 
                         <!--Actions-->
-                        <StackPanel Orientation="Horizontal"
+                        <StackPanel Grid.Column="1"
+                                    Orientation="Horizontal"
                                     HorizontalAlignment="Right">
                             <controls:PathDataButton VerticalAlignment="Center"
                                                      Command="{Binding CopyToClipboardCommand}"
