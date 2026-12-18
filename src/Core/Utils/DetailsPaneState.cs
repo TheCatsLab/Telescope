@@ -29,17 +29,46 @@ internal static class SearchScopeHighlights
 /// <summary>
 /// The details header, the configuration document, and the per-tab counts for one selected resource.
 /// Built from that resource's own snapshot so the header cannot name a different node than the JSON.
+/// A plain struct: a positional record would require IsExternalInit, which net48 does not ship.
 /// </summary>
-internal readonly record struct DetailsPaneState(
-    string HeaderId,
-    string ConfigurationJson,
-    int ConfigurationCount,
-    int TagsCount,
-    int EnvironmentVariablesCount,
-    bool HighlightConfiguration,
-    bool HighlightTags,
-    bool HighlightEnvironmentVariables)
+internal readonly struct DetailsPaneState
 {
+    public DetailsPaneState(
+        string headerId,
+        string configurationJson,
+        int configurationCount,
+        int tagsCount,
+        int environmentVariablesCount,
+        bool highlightConfiguration,
+        bool highlightTags,
+        bool highlightEnvironmentVariables)
+    {
+        HeaderId = headerId;
+        ConfigurationJson = configurationJson;
+        ConfigurationCount = configurationCount;
+        TagsCount = tagsCount;
+        EnvironmentVariablesCount = environmentVariablesCount;
+        HighlightConfiguration = highlightConfiguration;
+        HighlightTags = highlightTags;
+        HighlightEnvironmentVariables = highlightEnvironmentVariables;
+    }
+
+    public string HeaderId { get; }
+
+    public string ConfigurationJson { get; }
+
+    public int ConfigurationCount { get; }
+
+    public int TagsCount { get; }
+
+    public int EnvironmentVariablesCount { get; }
+
+    public bool HighlightConfiguration { get; }
+
+    public bool HighlightTags { get; }
+
+    public bool HighlightEnvironmentVariables { get; }
+
     public static DetailsPaneState ForSelection(
         string id,
         string configurationJson,

@@ -1,4 +1,5 @@
 ﻿using Cats.Telescope.VsExtension.Core;
+using Cats.Telescope.VsExtension.Core.Utils;
 using System;
 using System.Text.RegularExpressions;
 using System.Windows;
@@ -149,8 +150,11 @@ internal class HighlightableTextBlock
         // to be dropped, so the header kept the previous resource's name
         if (GetIsBusy(textblock))
         {
-            if (!string.Equals(e.NewValue as string, GetPaintingText(textblock), StringComparison.Ordinal))
-                SetRefreshQueued(textblock, true);
+            // Clearing inlines reports "" and then the same text. A match clears
+            // the queue. Leaving it set made FinishBusy paint again, forever.
+            SetRefreshQueued(
+                textblock,
+                HighlightPaintQueue.IsDifferent(GetPaintingText(textblock), e.NewValue as string));
 
             return;
         }
@@ -165,13 +169,33 @@ internal class HighlightableTextBlock
     /// </summary>
     private static void ApplyInternalText(TextBlock textblock, string text)
     {
-        if (textblock.Inlines.Count > 0 || !string.Equals(textblock.Text, text, StringComparison.Ordinal))
-            textblock.Text = text;
+        if (textblock == null)
+            return;
 
-        if (GetActive(textblock))
-            Highlight(textblock);
-        else
-            ClearHighlight(textblock);
+        if (GetIsBusy(textblock))
+        {
+            SetRefreshQueued(
+                textblock,
+                HighlightPaintQueue.IsDifferent(GetPaintingText(textblock), text));
+            return;
+        }
+
+        SetIsBusy(textblock, true);
+        SetPaintingText(textblock, text);
+        try
+        {
+            if (textblock.Inlines.Count > 0 || !string.Equals(textblock.Text, text, StringComparison.Ordinal))
+                textblock.Text = text;
+
+            if (GetActive(textblock))
+                Paint(textblock, text);
+            else
+                ClearHighlight(textblock);
+        }
+        finally
+        {
+            FinishBusy(textblock);
+        }
     }
 
     #endregion
@@ -223,14 +247,18 @@ internal class HighlightableTextBlock
     /// </summary>
     private static void FinishBusy(TextBlock textblock)
     {
+        string painted = GetPaintingText(textblock);
+        bool queued = GetRefreshQueued(textblock);
+        string pending = GetInternalText(textblock);
+
+        SetRefreshQueued(textblock, false);
         SetIsBusy(textblock, false);
         SetPaintingText(textblock, null);
 
-        if (!GetRefreshQueued(textblock))
+        if (!queued || !HighlightPaintQueue.IsDifferent(painted, pending))
             return;
 
-        SetRefreshQueued(textblock, false);
-        ApplyInternalText(textblock, GetInternalText(textblock));
+        ApplyInternalText(textblock, pending);
     }
 
     #endregion
@@ -289,7 +317,7 @@ internal class HighlightableTextBlock
 
     private static void Highlight(TextBlock textblock)
     {
-        if (textblock == null)
+        if (textblock == null || GetIsBusy(textblock))
             return;
 
         // an inactive block must drop inlines from a previous name; returning here
@@ -300,116 +328,134 @@ internal class HighlightableTextBlock
             return;
         }
 
-        string text = textblock.Text;
+        bool hadInternalBinding = textblock.GetBindingExpression(HighlightableTextBlock.InternalTextProperty) != null;
+        EnsureInternalTextBinding(textblock);
 
-        if (textblock.GetBindingExpression(HighlightableTextBlock.InternalTextProperty) == null)
+        if (GetIsBusy(textblock))
+            return;
+
+        // A newly installed binding already pushed its value through OnInternalTextChanged
+        // when that value changed, and that pass built the inlines. Refresh an existing
+        // binding, and paint a stored value that did not raise.
+        if (hadInternalBinding
+            || (textblock.Inlines.Count == 0 && !string.IsNullOrEmpty(textblock.Text)))
         {
-            var textBinding = textblock.GetBindingExpression(TextBlock.TextProperty);
+            ApplyInternalText(textblock, textblock.Text);
+        }
+    }
 
-            if (textBinding != null)
-            {
-                textblock.SetBinding(HighlightableTextBlock.InternalTextProperty, textBinding.ParentBindingBase);
-            }
-            else
-            {
-                // no Text binding: a one-shot self-binding delivers the change notifications
-                // through the binding engine instead of the DependencyPropertyDescriptor,
-                // whose static table roots the TextBlock until an Unloaded that is not
-                // guaranteed to fire
-                textblock.SetBinding(HighlightableTextBlock.InternalTextProperty, new Binding(nameof(TextBlock.Text))
-                {
-                    Source = textblock,
-                    Mode = BindingMode.OneWay
-                });
-            }
+    private static void EnsureInternalTextBinding(TextBlock textblock)
+    {
+        if (textblock.GetBindingExpression(HighlightableTextBlock.InternalTextProperty) != null)
+            return;
+
+        var textBinding = textblock.GetBindingExpression(TextBlock.TextProperty);
+
+        if (textBinding != null)
+        {
+            textblock.SetBinding(HighlightableTextBlock.InternalTextProperty, textBinding.ParentBindingBase);
+            return;
         }
 
-        if (!string.IsNullOrEmpty(text))
+        // no Text binding: a one-shot self-binding delivers the change notifications
+        // through the binding engine instead of the DependencyPropertyDescriptor,
+        // whose static table roots the TextBlock until an Unloaded that is not
+        // guaranteed to fire
+        textblock.SetBinding(HighlightableTextBlock.InternalTextProperty, new Binding(nameof(TextBlock.Text))
         {
-            SetIsBusy(textblock, true);
-            SetPaintingText(textblock, text);
+            Source = textblock,
+            Mode = BindingMode.OneWay
+        });
+    }
 
-            var toHighlight = GetHightlightText(textblock);
+    /// <summary>
+    /// Writes <paramref name="text"/> with match runs. The caller owns <see cref="IsBusyProperty"/>
+    /// and always leaves it in a finally, including when the regex rejects the pattern.
+    /// </summary>
+    private static void Paint(TextBlock textblock, string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            textblock.Inlines.Clear();
+            textblock.SetCurrentValue(TextBlock.TextProperty, string.Empty);
+            return;
+        }
 
-            if (!string.IsNullOrEmpty(toHighlight))
+        var toHighlight = GetHightlightText(textblock);
+
+        if (string.IsNullOrEmpty(toHighlight))
+        {
+            textblock.Inlines.Clear();
+            textblock.SetCurrentValue(TextBlock.TextProperty, text);
+            return;
+        }
+
+        RegexOptions regexOptions = RegexOptions.None;
+
+        if (!GetCaseSensitive(textblock))
+            regexOptions ^= RegexOptions.IgnoreCase;
+
+        string[] matches;
+
+        try
+        {
+            // the highlight text is escaped, so this is a literal search; the timeout
+            // still caps a pathological input the same way the tree filter does
+            matches = Regex.Split(
+                text,
+                string.Format("({0})", Regex.Escape(toHighlight)),
+                regexOptions,
+                TelescopeConstants.Filter.MatchTimeout);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            textblock.Inlines.Clear();
+            textblock.SetCurrentValue(TextBlock.TextProperty, text);
+            return;
+        }
+        catch (ArgumentException)
+        {
+            textblock.Inlines.Clear();
+            textblock.SetCurrentValue(TextBlock.TextProperty, text);
+            return;
+        }
+
+        textblock.Inlines.Clear();
+
+        var highlightBrush = GetHighlightBrush(textblock);
+        var highlightTextBrush = GetHighlightTextBrush(textblock);
+
+        foreach (var subString in matches)
+        {
+            if (string.Compare(subString, toHighlight, true) == 0)
             {
-                RegexOptions regexOptions = RegexOptions.None;
-
-                if (!GetCaseSensitive(textblock))
-                    regexOptions ^= RegexOptions.IgnoreCase;
-
-                string[] matches;
-
-                try
+                var formattedText = new Run(subString)
                 {
-                    // the highlight text is escaped, so this is a literal search; the timeout
-                    // still caps a pathological input the same way the tree filter does
-                    matches = Regex.Split(
-                        text,
-                        string.Format("({0})", Regex.Escape(toHighlight)),
-                        regexOptions,
-                        TelescopeConstants.Filter.MatchTimeout);
-                }
-                catch (RegexMatchTimeoutException)
+                    Background = highlightBrush,
+                    Foreground = highlightTextBrush,
+                };
+
+                if (GetBold(textblock))
                 {
-                    textblock.Inlines.Clear();
-                    textblock.SetCurrentValue(TextBlock.TextProperty, text);
-                    FinishBusy(textblock);
-                    return;
-                }
-                catch (ArgumentException)
-                {
-                    textblock.Inlines.Clear();
-                    textblock.SetCurrentValue(TextBlock.TextProperty, text);
-                    FinishBusy(textblock);
-                    return;
+                    formattedText.FontWeight = FontWeights.Bold;
                 }
 
-                textblock.Inlines.Clear();
-
-                var highlightBrush = GetHighlightBrush(textblock);
-                var highlightTextBrush = GetHighlightTextBrush(textblock);
-
-                foreach (var subString in matches)
+                if (GetItalic(textblock))
                 {
-                    if (string.Compare(subString, toHighlight, true) == 0)
-                    {
-                        var formattedText = new Run(subString)
-                        {
-                            Background = highlightBrush,
-                            Foreground = highlightTextBrush,
-                        };
-
-                        if (GetBold(textblock))
-                        {
-                            formattedText.FontWeight = FontWeights.Bold;
-                        }
-
-                        if (GetItalic(textblock))
-                        {
-                            formattedText.FontStyle = FontStyles.Italic;
-                        }
-
-                        if (GetUnderline(textblock))
-                        {
-                            formattedText.TextDecorations.Add(TextDecorations.Underline);
-                        }
-
-                        textblock.Inlines.Add(formattedText);
-                    }
-                    else
-                    {
-                        textblock.Inlines.Add(subString);
-                    }
+                    formattedText.FontStyle = FontStyles.Italic;
                 }
+
+                if (GetUnderline(textblock))
+                {
+                    formattedText.TextDecorations.Add(TextDecorations.Underline);
+                }
+
+                textblock.Inlines.Add(formattedText);
             }
             else
             {
-                textblock.Inlines.Clear();
-                textblock.SetCurrentValue(TextBlock.TextProperty, text);
+                textblock.Inlines.Add(subString);
             }
-
-            FinishBusy(textblock);
         }
     }
 

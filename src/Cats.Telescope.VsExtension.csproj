@@ -109,6 +109,7 @@
     <Compile Include="Core\Utils\ClipboardText.cs" />
     <Compile Include="Core\Utils\ContextMenuRow.cs" />
     <Compile Include="Core\Utils\DetailsPaneState.cs" />
+    <Compile Include="Core\Utils\HighlightPaintQueue.cs" />
     <Compile Include="Core\Utils\InfoBarService.cs" />
     <Compile Include="Core\Utils\LoadFailure.cs" />
     <Compile Include="Core\Utils\LruCache.cs" />
