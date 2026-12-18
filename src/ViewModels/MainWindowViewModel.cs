@@ -407,14 +407,34 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         get => _selectedNode;
         set
         {
-            if(value is null || value.IsVisible)
-            {
-                _selectedNode = value;
-                RaisePropertyChanged();
+            if (value is not null && !value.IsVisible)
+                return;
 
-                // the configuration and the app settings are loaded lazily
-                EnsureSelectedNodeDetailsAsync(value).Forget();
+            if (ReferenceEquals(_selectedNode, value))
+            {
+                // the tree reports this node again while its container is being selected.
+                // keep the blue bar, and do not load the details a second time
+                if (_selectedNode != null)
+                    _selectedNode.IsCurrent = true;
+
+                return;
             }
+
+            ResourceNode previous = _selectedNode;
+            _selectedNode = value;
+
+            // mark the new row before clearing the old one, so the tree never
+            // reports an empty selection in between and re-enters this setter
+            if (_selectedNode != null)
+                _selectedNode.IsCurrent = true;
+
+            if (previous != null)
+                previous.IsCurrent = false;
+
+            RaisePropertyChanged();
+
+            // the configuration and the app settings are loaded lazily
+            EnsureSelectedNodeDetailsAsync(value).Forget();
         }
     }
 

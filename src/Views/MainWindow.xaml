@@ -428,6 +428,8 @@
                                 <Setter Property="VirtualizingPanel.CacheLength" Value="1,1"/>
                                 <Setter Property="VirtualizingPanel.CacheLengthUnit" Value="Page"/>
                                 <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}"/>
+                                <!-- the current row follows the view-model selection, including after a container is regenerated -->
+                                <Setter Property="IsSelected" Value="{Binding IsCurrent, Mode=TwoWay}"/>
                                 <!-- relay the window view model to the context menu, which lives outside the visual tree -->
                                 <Setter Property="Tag" Value="{Binding DataContext, RelativeSource={RelativeSource AncestorType=UserControl}}"/>
                                 <Setter Property="ContextMenu">

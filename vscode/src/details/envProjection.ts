@@ -1,3 +1,4 @@
+import { FilterBy, hasFlag } from "../filtering/filterBy";
 import { countLiteralOccurrences } from "../filtering/nodeFilterMatcher";
 import type { NodeFilter } from "../filtering/nodeFilter";
 import { countRegexMatches } from "../filtering/safeRegex";
@@ -32,7 +33,11 @@ export function projectEnvironmentVariables(
 }
 
 function valueMatchCounts(values: string[], filter: NodeFilter | null | undefined): number[] {
-    if (values.length === 0 || !filter || !filter.searchText || filter.patternTimedOut) {
+    if (values.length === 0
+        || !filter
+        || !filter.searchText
+        || filter.patternTimedOut
+        || !hasFlag(filter.filterByOptions, FilterBy.ResourceEnvironmentVariableValues)) {
         return values.map(() => 0);
     }
 
