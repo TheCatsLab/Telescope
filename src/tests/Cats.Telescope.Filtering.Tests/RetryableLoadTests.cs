@@ -181,4 +181,54 @@ public class RetryableLoadTests
 
         Assert.Equal("first", await load.EnsureAsync());
     }
+
+    [Fact]
+    public async Task EnsureAsync_Failure_InvokesOnFailure_AndStillRetries()
+    {
+        int calls = 0;
+        List<string> failures = new();
+        RetryableLoad<string> load = new(() =>
+        {
+            calls++;
+            if (calls == 1)
+                throw new InvalidOperationException("Access denied (403)");
+
+            return Task.FromResult("recovered");
+        });
+
+        Assert.Null(await load.EnsureAsync(
+            publish: null,
+            onFailure: ex =>
+            {
+                failures.Add(ex.Message);
+                return Task.CompletedTask;
+            }));
+
+        Assert.Equal(new[] { "Access denied (403)" }, failures);
+        Assert.False(load.HasValue);
+
+        Assert.Equal("recovered", await load.EnsureAsync());
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task EnsureAsync_Cancellation_DoesNotInvokeOnFailure()
+    {
+        int failures = 0;
+        using CancellationTokenSource cts = new();
+        cts.Cancel();
+
+        RetryableLoad<string> load = new(() => Task.FromCanceled<string>(cts.Token));
+
+        Assert.Null(await load.EnsureAsync(
+            publish: null,
+            onFailure: _ =>
+            {
+                failures++;
+                return Task.CompletedTask;
+            }));
+
+        Assert.Equal(0, failures);
+        Assert.False(load.HasValue);
+    }
 }

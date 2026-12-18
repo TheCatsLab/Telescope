@@ -3,7 +3,7 @@
     <Metadata>
         <Identity Id="Cats.Telescope.VsExtension.9e8464d9-9a31-41dc-a28c-8f4bce24c069" Version="1.3" Language="en-US" Publisher="The Cats Dev Lab" />
         <DisplayName>Telescope</DisplayName>
-        <Description xml:space="preserve">Simple, fast and flexible Azure Logic Apps search</Description>
+        <Description xml:space="preserve">Fast search across Azure Logic Apps, App Services and Function Apps (including deployment slots), and their configuration, tags and environment variables.</Description>
         <Icon>logo.png</Icon>
     </Metadata>
     <Installation>
