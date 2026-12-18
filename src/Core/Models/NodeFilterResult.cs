@@ -3,7 +3,7 @@ using System.Collections.Generic;
 
 namespace Cats.Telescope.VsExtension.Core.Models;
 
-internal record struct NodeFilterResult
+internal struct NodeFilterResult
 {
     // A filter pass creates one result per tree node, while only a small fraction of
     // the nodes actually match. Sharing the empty list keeps non-matching results
@@ -61,8 +61,18 @@ internal record struct NodeFilterResult
 }
 
 /// <summary>
-/// Presents a match of a filter by <paramref name="By"/> <paramref name="Count"/> times
+/// Presents a match of a filter by <see cref="By"/> <see cref="Count"/> times.
+/// A plain struct: a positional record would require IsExternalInit, which net48 does not ship.
 /// </summary>
-/// <param name="By"></param>
-/// <param name="Count"></param>
-internal record struct Match(FilterBy By, int Count);
+internal readonly struct Match
+{
+    public Match(FilterBy by, int count)
+    {
+        By = by;
+        Count = count;
+    }
+
+    public FilterBy By { get; }
+
+    public int Count { get; }
+}
