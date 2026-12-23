@@ -105,4 +105,12 @@ internal class NodeFilter
             return _matcher;
         }
     }
+
+    /// <summary>
+    /// The comparison of a literal search. An ignored case folds ordinally, so a hit
+    /// does not depend on the current culture.
+    /// </summary>
+    public StringComparison LiteralComparison => StringComparison.IsIgnoreCaseComparison()
+        ? StringComparison.OrdinalIgnoreCase
+        : StringComparison.Ordinal;
 }

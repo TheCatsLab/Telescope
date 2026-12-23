@@ -1,4 +1,6 @@
-﻿using System;
+﻿using Cats.Telescope.VsExtension.Core.Extensions;
+using Microsoft.VisualStudio.Shell;
+using System;
 using System.Threading.Tasks;
 using System.Windows.Input;
 
@@ -60,9 +62,11 @@ public class AsyncRelayCommand : ICommand
         {
             await ExecuteAsync(parameter);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            throw;
+            // Execute is async void: a rethrow from here is unhandled at the process level
+            // and takes Visual Studio down. A failed expand or details retry stays local.
+            ex.LogAsync().Forget();
         }
         finally
         {

@@ -2,7 +2,6 @@
 using Microsoft.VisualStudio.Shell.Interop;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
-using System.Windows.Forms;
 
 namespace Cats.Telescope.VsExtension.Core.Utils;
 
@@ -37,16 +36,8 @@ internal class InfoBarService : IVsInfoBarUIEvents
     public void OnActionItemClicked(IVsInfoBarUIElement infoBarUIElement, IVsInfoBarActionItem actionItem)
     {
         ThreadHelper.ThrowIfNotOnUIThread();
-        string context = (string)actionItem.ActionContext;
 
-        if (context == "yes")
-        {
-            MessageBox.Show("You clicked Yes!");
-        }
-        else
-        {
-            MessageBox.Show("You clicked No!");
-        }
+        // the bars shown today carry text and a close button only, no action items
     }
 
     public static void Initialize(IAsyncServiceProvider serviceProvider)

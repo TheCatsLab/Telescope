@@ -113,23 +113,35 @@
                              StrokeThickness="2"
                              StrokeDashArray="11 4.7"
                              RenderTransformOrigin="0.5,0.5">
+                        <!-- the wheel turns only while it is shown: a Forever clock started on
+                             Loaded kept ticking for the Hidden wheel for as long as the tool
+                             window lived. The Triggers of an element take EventTriggers only,
+                             a property trigger has to live in a Style. -->
+                        <Ellipse.Style>
+                            <Style TargetType="Ellipse">
+                                <Style.Triggers>
+                                    <Trigger Property="IsVisible" Value="True">
+                                        <Trigger.EnterActions>
+                                            <BeginStoryboard x:Name="WheelSpin">
+                                                <Storyboard>
+                                                    <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)"
+                                                                     From="0"
+                                                                     To="360"
+                                                                     Duration="0:0:1.2"
+                                                                     RepeatBehavior="Forever"/>
+                                                </Storyboard>
+                                            </BeginStoryboard>
+                                        </Trigger.EnterActions>
+                                        <Trigger.ExitActions>
+                                            <RemoveStoryboard BeginStoryboardName="WheelSpin"/>
+                                        </Trigger.ExitActions>
+                                    </Trigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Ellipse.Style>
                         <Ellipse.RenderTransform>
-                            <RotateTransform x:Name="WheelRotate"/>
+                            <RotateTransform/>
                         </Ellipse.RenderTransform>
-                        <Ellipse.Triggers>
-                            <EventTrigger RoutedEvent="Loaded">
-                                <BeginStoryboard>
-                                    <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="WheelRotate"
-                                                         Storyboard.TargetProperty="Angle"
-                                                         From="0"
-                                                         To="360"
-                                                         Duration="0:0:1.2"
-                                                         RepeatBehavior="Forever"/>
-                                    </Storyboard>
-                                </BeginStoryboard>
-                            </EventTrigger>
-                        </Ellipse.Triggers>
                     </Ellipse>
                 </Grid>
             </ControlTemplate>
@@ -167,7 +179,6 @@
                                             EnterKeyDefault="True"
                                             UseCaseOption="True"
                                             UseRegexOption="True"
-                                            SearchStarted="SearchControl_SearchStarted"
                                             UseRegex="{Binding UseRegex, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                             IsCaseSensitive="{Binding IsCaseSensitive, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
 
@@ -391,10 +402,12 @@
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
 
-                    <TreeView Grid.Row="0"
+                    <TreeView x:Name="ResourceTreeView"
+                              Grid.Row="0"
                               Margin="0,5,10,0"
                               Padding="5, 10"
                               ItemsSource="{Binding ResourceNodes}"
+                              PreviewKeyDown="ResourceTreeView_PreviewKeyDown"
                               VirtualizingPanel.IsVirtualizing="True"
                               VirtualizingPanel.VirtualizationMode="Standard"
                               ScrollViewer.CanContentScroll="True">
@@ -571,8 +584,12 @@
                                     <DataTrigger Binding="{Binding FilterMatches.Matches}" Value="True">
                                         <Setter TargetName="NodeMatchBadge" Property="Visibility" Value="Visible"/>
                                     </DataTrigger>
-                                    <!-- the checkbox appears on hover and stays visible while the node (or its children) is selected -->
+                                    <!-- the checkbox appears on hover, while the row has the keyboard focus,
+                                         and stays visible while the node (or its children) is selected -->
                                     <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=TreeViewItem}}" Value="True">
+                                        <Setter TargetName="NodeCheckbox" Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding IsKeyboardFocusWithin, RelativeSource={RelativeSource AncestorType=TreeViewItem}}" Value="True">
                                         <Setter TargetName="NodeCheckbox" Property="Visibility" Value="Visible"/>
                                     </DataTrigger>
                                     <DataTrigger Binding="{Binding IsChecked}" Value="{x:Null}">

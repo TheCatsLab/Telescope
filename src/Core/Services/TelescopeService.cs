@@ -323,9 +323,11 @@ internal class TelescopeService : IDisposable
                         {
                             ArmId = app.Data.Id?.ToString(),
                             // the formatted JSON is only needed when the node is inspected
+                            // Task.Run keeps the parse and the indentation of a large
+                            // definition off the UI thread when a node is selected
                             DataLoader = rawData is null
                                 ? null
-                                : () => Task.FromResult(FormatJson(rawData)),
+                                : () => Task.Run(() => FormatJson(rawData)),
                             Tags = app.Data.Tags?.ToDictionary(kvp => kvp.Key, kvp => kvp.Value)
                         });
 
@@ -388,9 +390,11 @@ internal class TelescopeService : IDisposable
                             // configuration and app settings are materialized on demand:
                             // fetching the settings for every app in every resource group
                             // costs one extra ARM request per app during the tree load
+                            // Task.Run keeps the parse and the indentation of a large
+                            // definition off the UI thread when a node is selected
                             DataLoader = rawData is null
                                 ? null
-                                : () => Task.FromResult(FormatJson(rawData)),
+                                : () => Task.Run(() => FormatJson(rawData)),
                             Tags = app.Data.Tags?.ToDictionary(kvp => kvp.Key, kvp => kvp.Value),
                             EnvironmentVariablesLoader = () => GetEnvironmentVariablesOrThrowAsync(appId, SessionToken)
                         });

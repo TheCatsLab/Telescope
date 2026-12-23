@@ -621,8 +621,11 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
 
         try
         {
-            // snapshot the tree for the background pass
+            // snapshot the tree for the background pass, on the UI thread: the child
+            // collections change as the nodes stream in, and a worker enumerating them
+            // at the same time is a race
             List<ResourceNode> roots = ResourceNodes.ToList();
+            List<ResourceNode> nodes = SnapshotTree(roots);
 
             Dictionary<ResourceNode, NodeFilterResult> matches = new();
 
@@ -640,20 +643,20 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
 
                 // the configuration and the app settings are lazy, so the scopes that read
                 // them must materialize the payload before the matching pass starts
-                await EnsureFilterDataAsync(roots, filter, reportProgress: reportsDataProgress);
+                await EnsureFilterDataAsync(nodes, filter, reportProgress: reportsDataProgress);
 
-                // the matching is the expensive part - it runs off the UI thread;
-                // the nodes are only read here, nothing is mutated
-                await Task.Run(() =>
-                {
-                    foreach (ResourceNode root in roots)
-                    {
-                        foreach (ResourceNode node in root.Descendants())
-                        {
-                            matches[node] = node.MatchesCount(filter);
-                        }
-                    }
-                });
+                // the matching is the expensive part - it runs off the UI thread, a partition
+                // per core: a data-scope search scans the configuration of every app, seconds
+                // of sequential work on a large tree. Only the snapshot is read here.
+                NodeFilterResult[] results = new NodeFilterResult[nodes.Count];
+
+                // built up front: the lazy field of the filter is not meant for many threads
+                _ = filter.Matcher;
+
+                await Task.Run(() => Parallel.For(0, nodes.Count, i => results[i] = nodes[i].MatchesCount(filter)));
+
+                for (int i = 0; i < nodes.Count; i++)
+                    matches[nodes[i]] = results[i];
             }
 
             // apply the results on the UI thread
@@ -714,13 +717,14 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
     /// <summary>
     /// Materializes the node payload(s) that the active filter scopes are going to read;
     /// both are lazy, so without this pre-pass a data/app-settings search would see null.
+    /// <paramref name="nodes"/> is a snapshot of the tree taken on the UI thread.
     /// The loads are independent, so they run concurrently off the UI thread - the ARM gate
     /// in the service caps the concurrency, turning the round-trips into ~8 parallel lanes
     /// instead of one sequential request chain.
     /// When <paramref name="reportProgress"/> is set, the scope chips show a spinner while
     /// the loads are running
     /// </summary>
-    private async Task EnsureFilterDataAsync(List<ResourceNode> roots, NodeFilter filter, bool reportProgress = false)
+    private async Task EnsureFilterDataAsync(List<ResourceNode> nodes, NodeFilter filter, bool reportProgress = false)
     {
         bool loadData = filter.FilterByOptions.HasFlag(FilterBy.ResourceData);
         bool loadEnvironmentVariables =
@@ -730,16 +734,12 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         if (!loadData && !loadEnvironmentVariables)
             return;
 
-        List<ResourceNode> nodes = new();
-        foreach (ResourceNode root in roots)
-            nodes.AddRange(root.Descendants());
-
         if (reportProgress && nodes.Count > 0)
             IsFilterDataLoading = true;
 
         await Task.Run(() =>
         {
-            List<Task> loads = new(nodes.Count);
+            List<Task> loads = new(nodes.Count * 2);
 
             foreach (ResourceNode node in nodes)
             {
@@ -1330,9 +1330,24 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
             !SelectedFilterOptions.HasFlag(FilterBy.ResourceEnvironmentVariableValues))
             return;
 
-        List<ResourceNode> roots = ResourceNodes.ToList();
+        List<ResourceNode> nodes = SnapshotTree(ResourceNodes.ToList());
 
-        EnsureFilterDataAsync(roots, new NodeFilter { FilterByOptions = SelectedFilterOptions }).Forget();
+        EnsureFilterDataAsync(nodes, new NodeFilter { FilterByOptions = SelectedFilterOptions }).Forget();
+    }
+
+    /// <summary>
+    /// Lists every node under <paramref name="roots"/>, placeholders included.
+    /// Call on the UI thread: the child collections change as the nodes stream in, and a
+    /// worker enumerating them at the same time is a race
+    /// </summary>
+    private static List<ResourceNode> SnapshotTree(List<ResourceNode> roots)
+    {
+        List<ResourceNode> nodes = new();
+
+        foreach (ResourceNode root in roots)
+            nodes.AddRange(root.Descendants());
+
+        return nodes;
     }
 
     /// <summary>
@@ -1351,7 +1366,8 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         {
             foreach (ResourceNode node in subscription.Descendants())
             {
-                if (node.IsContainerNode || node.Type == ResourceNodeType.Empty || node.Type == ResourceNodeType.GenericResource)
+                // placeholders and retry links are not apps
+                if (node.IsContainerNode || node.Type == ResourceNodeType.Empty || node.Type == ResourceNodeType.Error || node.Type == ResourceNodeType.GenericResource)
                     continue;
 
                 totalApps++;
@@ -1433,11 +1449,9 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
 
     #region Event Handlers
 
-    private void TelescopeService_LoadingCompleted(object sender, Guid actionId)
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "VSTHRD100:Avoid async void methods", Justification = "Async event handler")]
+    private async void TelescopeService_LoadingCompleted(object sender, Guid actionId)
     {
-        if (_isDisposed)
-            return;
-
         bool removed;
         bool becameIdle;
 
@@ -1451,10 +1465,33 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         if (!becameIdle)
             return;
 
-        Free();
-        ReApplyFilterToLoadedNodes();
-        UpdateFilterFeedback();
-        WarmUpFilterData();
+        // loadings complete on worker threads, the tree read below is owned by the UI thread
+        await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+
+        try
+        {
+            if (_isDisposed)
+                return;
+
+            lock (_loadingsSync)
+            {
+                // a loading that started while the switch was pending owns the busy state
+                // now; its own completion brings the tree up to date
+                becameIdle = _activeLoadings.Count == 0;
+            }
+
+            if (!becameIdle)
+                return;
+
+            Free();
+            ReApplyFilterToLoadedNodes();
+            UpdateFilterFeedback();
+            WarmUpFilterData();
+        }
+        catch (Exception ex)
+        {
+            ex.LogAsync().Forget();
+        }
     }
 
     private void TelescopeService_LoadingStarted(object sender, Guid actionId)
