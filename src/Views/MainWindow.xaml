@@ -176,6 +176,7 @@
                                             FilterCommand="{Binding FilterCommand}"
                                             Delay="{x:Static core:TelescopeConstants+Filter.Delay}"
                                             SearchText="{Binding SearchText, Mode=TwoWay}"
+                                            IsSearchRunning="{Binding IsSearchPending}"
                                             EnterKeyDefault="True"
                                             UseCaseOption="True"
                                             UseRegexOption="True"

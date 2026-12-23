@@ -14,6 +14,7 @@ public partial class SearchControl : UserControl
 {
     private const short MaximumQueriesListSize = 5;
     private DispatcherTimer _searchTimer;
+    private bool _resumeSearchOnLoad;
 
     public event EventHandler<string> SearchStarted;
 
@@ -29,7 +30,22 @@ public partial class SearchControl : UserControl
 
         // a pending debounce keeps the DispatcherTimer rooted by the dispatcher,
         // which holds this control through its Tick handler - stop it on unload
-        Unloaded += (s, e) => _searchTimer?.Stop();
+        Unloaded += (s, e) =>
+        {
+            // the text it was waiting for stays in the box and the tree still has to catch up
+            // with it: the pause goes on where it stopped once the control is loaded again
+            _resumeSearchOnLoad = _searchTimer is { IsEnabled: true };
+            _searchTimer?.Stop();
+        };
+
+        Loaded += (s, e) =>
+        {
+            if (_resumeSearchOnLoad)
+            {
+                _resumeSearchOnLoad = false;
+                _searchTimer?.Start();
+            }
+        };
     }
 
     /// <summary>
@@ -70,6 +86,23 @@ public partial class SearchControl : UserControl
             return;
 
         searchControl.InvokeSearch();
+    }
+
+    #endregion
+
+    #region IsSearchRunning
+
+    public static readonly DependencyProperty IsSearchRunningProperty = DependencyProperty.Register(
+        "IsSearchRunning", typeof(bool), typeof(SearchControl), new PropertyMetadata(false));
+
+    /// <summary>
+    /// True while the results do not reflect <see cref="SearchText"/> yet - shows the
+    /// progress strip under the box for exactly that long
+    /// </summary>
+    public bool IsSearchRunning
+    {
+        get => (bool)GetValue(IsSearchRunningProperty);
+        set => SetValue(IsSearchRunningProperty, value);
     }
 
     #endregion

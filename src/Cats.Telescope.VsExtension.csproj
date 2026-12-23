@@ -115,6 +115,7 @@
     <Compile Include="Core\Utils\LruCache.cs" />
     <Compile Include="Core\Utils\MatchMarkRows.cs" />
     <Compile Include="Core\Utils\RetryableLoad.cs" />
+    <Compile Include="Core\Utils\SearchSync.cs" />
     <Compile Include="Core\Utils\SlotConfiguration.cs" />
     <Compile Include="Core\Utils\TreeFilterVisibility.cs" />
     <Compile Include="Core\Utils\UserSettingsService.cs" />

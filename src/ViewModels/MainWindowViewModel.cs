@@ -65,6 +65,11 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
     private bool _showEnvironmentVariableValues;
     private bool _appliedIsRegex;
     private bool _isFilterDataLoading;
+    private bool _isSearchPending;
+
+    // the input of the last filter pass that failed: nothing more will happen for it, so the
+    // search progress must stop instead of promising a search that is over
+    private SearchState? _failedSearchState;
 
     // the filter pass queue: a running pass flips _isFiltering, the requests arriving
     // meanwhile are parked in the pending slots and drained when the pass completes;
@@ -195,6 +200,7 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
             _selectedFilterOptions = value;
             RaisePropertyChanged();
             RaiseFilterSettingsChanged();
+            UpdateSearchPending();
 
             // the scope chips and the options popup checkboxes apply live:
             // the current search is re-run as soon as the scopes change
@@ -285,6 +291,24 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
     }
 
     /// <summary>
+    /// True while the tree does not reflect the search box yet: the text or an option has
+    /// changed and the pass for it is still waiting for the debounce or running. The search
+    /// box shows its progress strip for exactly that long
+    /// </summary>
+    public bool IsSearchPending
+    {
+        get => _isSearchPending;
+        private set
+        {
+            if (_isSearchPending == value)
+                return;
+
+            _isSearchPending = value;
+            RaisePropertyChanged();
+        }
+    }
+
+    /// <summary>
     /// Filter scopes the user can enable right from the empty state to widen the search
     /// </summary>
     public IEnumerable<ScopeSuggestion> ScopeSuggestions
@@ -321,6 +345,7 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
             _isCaseSensitive = value;
             RaisePropertyChanged();
             RaiseFilterSettingsChanged();
+            UpdateSearchPending();
         }
     }
 
@@ -381,6 +406,7 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         {
             _useRegex = value;
             RaisePropertyChanged();
+            UpdateSearchPending();
         }
     }
 
@@ -396,6 +422,7 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         {
             _searchText = value;
             RaisePropertyChanged();
+            UpdateSearchPending();
         }
     }
 
@@ -560,9 +587,24 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
             _isFiltering = true;
         }
 
+        if (!forceReapply)
+        {
+            // a new request is a retry of an input that failed before
+            _failedSearchState = null;
+        }
+
+        UpdateSearchPending();
+
         try
         {
             await OnFilterCoreAsync(filterOptions, forceReapply);
+        }
+        catch
+        {
+            // InvokeFilter's Forget() still swallows it; the progress strip only has to stop
+            _failedSearchState = new SearchState(
+                filterOptions.QueryText, SelectedFilterOptions, filterOptions.StringComparison, filterOptions.UseRegex);
+            throw;
         }
         finally
         {
@@ -578,6 +620,8 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
                 _pendingReapply = false;
             }
 
+            UpdateSearchPending();
+
             if (pending != null)
             {
                 await RunFilterAsync(pending, forceReapply: false);
@@ -587,6 +631,48 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
                 await RunFilterAsync(BuildAppliedFilterOptions(), forceReapply: true);
             }
         }
+    }
+
+    /// <summary>
+    /// Recalculates <see cref="IsSearchPending"/>: the tree has caught up when the applied
+    /// search asks for the same thing as the box. The input properties change on the UI
+    /// thread; the load-completion re-applies can reach here from another thread and are
+    /// sent there first
+    /// </summary>
+    private void UpdateSearchPending()
+    {
+        if (Application.Current is { } application && !application.Dispatcher.CheckAccess())
+        {
+            ThreadHelper.JoinableTaskFactory.Run(async () =>
+            {
+                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+
+                UpdateSearchPending();
+            });
+
+            return;
+        }
+
+        bool running;
+
+        lock (_filterQueueSync)
+        {
+            running = _isFiltering;
+        }
+
+        IsSearchPending = SearchSync.IsPending(CurrentSearchState(), AppliedSearchState(), _failedSearchState, running);
+    }
+
+    private SearchState CurrentSearchState()
+    {
+        StringComparison comparison = IsCaseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+
+        return new SearchState(SearchText, SelectedFilterOptions, comparison, UseRegex);
+    }
+
+    private SearchState AppliedSearchState()
+    {
+        return new SearchState(_appliedSearchQueryText, _appliedFilterOption, _appliedStringComparison, _appliedIsRegex);
     }
 
     /// <summary>
@@ -896,6 +982,7 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         _isDisposed = true;
 
         SetLoadingStatusTimerEnabled(false);
+        IsSearchPending = false;
 
         _telescopeService.LoadingStarted -= TelescopeService_LoadingStarted;
         _telescopeService.LoadingCompleted -= TelescopeService_LoadingCompleted;
