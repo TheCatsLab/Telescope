@@ -137,9 +137,11 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
             return this.filterNodes(element.children);
         } catch (error) {
             if (error instanceof Error && error.name === "AbortError") {
-                // cancelled loads stay "not loaded" so the next expand tries again.
-                // Caching [] here made the node look empty until a manual Refresh.
-                return [];
+                // The node stays "not loaded" so the next expand tries again (caching []
+                // made the node look empty until a manual Refresh). The row is not cached
+                // either, but a node without children still reads as "nothing in here":
+                // say the load was cancelled, with the same retry as a failed load.
+                return [this.errorNode(element, "Loading cancelled. Click to retry")];
             }
 
             if (element && element.loadGeneration !== generation) {
@@ -551,8 +553,9 @@ export class TelescopeTreeProvider implements vscode.TreeDataProvider<ResourceNo
         return node;
     }
 
-    private errorNode(parent?: ResourceNode): ResourceNode {
-        const node = new ResourceNode("Loading failed. Click to retry", ResourceNodeType.Error);
+    /** A row that offers the retry of a children load that did not complete */
+    private errorNode(parent?: ResourceNode, label = "Loading failed. Click to retry"): ResourceNode {
+        const node = new ResourceNode(label, ResourceNodeType.Error);
         node.parent = parent;
         return node;
     }

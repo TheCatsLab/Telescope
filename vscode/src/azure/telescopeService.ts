@@ -446,22 +446,26 @@ export class TelescopeService {
 
         try {
             return await this.trackLoad(async () => {
-                const slots: AppResourceInfo[] = [];
+                // the list gives the envelopes only; the details of the slots load through
+                // the bounded pool, like the apps of a group, instead of two serial
+                // requests per slot
+                const envelopes: Array<{ name: string; armId: string; tags: Record<string, string> | null }> = [];
 
                 for await (const slot of client.webApps.listSlots(resourceGroupName, siteName, { abortSignal })) {
                     // the slot resource name is composite ("sitename/slotname"), the display name is its last segment
-                    const slotName = slot.name?.split("/").pop() ?? slot.name ?? "unknown";
-                    const details = await this.loadSlotDetails(subscription, resourceGroupName, siteName, slotName, abortSignal, client);
-
-                    slots.push({
-                        name: slotName,
+                    envelopes.push({
+                        name: slot.name?.split("/").pop() ?? slot.name ?? "unknown",
                         armId: slot.id ?? "",
                         tags: slot.tags ? { ...slot.tags } : null,
-                        ...details,
                     });
                 }
 
-                return slots;
+                return await runLimited(envelopes.map((envelope) => async (): Promise<AppResourceInfo> => ({
+                    name: envelope.name,
+                    armId: envelope.armId,
+                    tags: envelope.tags,
+                    ...await this.loadSlotDetails(subscription, resourceGroupName, siteName, envelope.name, abortSignal, client),
+                })));
             });
         } finally {
             dispose();

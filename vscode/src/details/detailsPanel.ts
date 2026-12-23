@@ -143,7 +143,7 @@ export class DetailsPanel {
 
         const armId = node.armId ?? node.id;
         if (DetailsPanel.openPanels.has(armId)) {
-            DetailsPanel.open(node, filter, extensionUri);
+            DetailsPanel.open(node, filter, extensionUri, true);
             return;
         }
 
@@ -155,16 +155,25 @@ export class DetailsPanel {
         DetailsPanel.openPanels.delete(current.armId);
         current.armId = armId;
         DetailsPanel.openPanels.set(armId, current);
-        DetailsPanel.open(node, filter, extensionUri);
+        DetailsPanel.open(node, filter, extensionUri, true);
     }
 
     /**
      * Opens (or focuses) the details of a resource; the contents are highlighted
-     * with the active filter - the accepted search query or the tree filter
+     * with the active filter - the accepted search query or the tree filter.
+     * <code>followsSelection</code> is set when the tree selection moves the panel:
+     * the keyboard focus then stays in the tree.
      */
-    public static open(node: ResourceNode, filter: NodeFilter | undefined, extensionUri: vscode.Uri): void {
+    public static open(node: ResourceNode, filter: NodeFilter | undefined, extensionUri: vscode.Uri, followsSelection = false): void {
         const armId = node.armId ?? node.id;
         const existing = DetailsPanel.openPanels.get(armId);
+
+        // The selection landing on the resource the panel already shows, under the same
+        // filter, changes nothing: a re-render reset the tab, the scroll position and the
+        // JSON tree, and the reveal took the keyboard focus out of the tree.
+        if (followsSelection && existing && existing.node === node && existing.filter === filter) {
+            return;
+        }
 
         const subscription = node.parent?.parent;
         const resourceGroup = node.parent;
@@ -206,7 +215,8 @@ export class DetailsPanel {
             existing.payload = payload;
             existing.panel.title = `${surface.header} — Telescope`;
             existing.panel.webview.html = existing.renderHtml(payload);
-            existing.panel.reveal();
+            // while the panel follows the tree selection, the keyboard stays in the tree
+            existing.panel.reveal(existing.panel.viewColumn, followsSelection);
             DetailsPanel.lastShown = existing;
             return;
         }
@@ -223,13 +233,23 @@ export class DetailsPanel {
             return;
         }
 
+        // The tree selection can rebind this panel to another resource while the reload
+        // is in flight. The outcome belongs to the resource the retry was clicked for;
+        // it must not land on whatever resource the panel shows by the time it arrives.
+        const target = this.node;
+        const filter = this.filter;
+
         try {
-            await reloader(this.node);
+            await reloader(target);
         } catch (error) {
-            this.node.configurationError = describeLoadFailure(error);
+            target.configurationError = describeLoadFailure(error);
         }
 
-        DetailsPanel.open(this.node, this.filter, this.extensionUri);
+        if (DetailsPanel.openPanels.get(target.armId ?? target.id) !== this) {
+            return;
+        }
+
+        DetailsPanel.open(target, filter, this.extensionUri);
     }
 
     private renderHtml(payload: DetailsPayload): string {

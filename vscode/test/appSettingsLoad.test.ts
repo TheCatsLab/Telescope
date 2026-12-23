@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const azure = vi.hoisted(() => ({
     get: vi.fn(),
+    listSlots: vi.fn(),
     listApplicationSettings: vi.fn(),
     listApplicationSettingsSlot: vi.fn(),
     getConfigurationSlot: vi.fn(),
@@ -11,6 +12,7 @@ vi.mock("@azure/arm-appservice", () => ({
     WebSiteManagementClient: class {
         webApps = {
             get: azure.get,
+            listSlots: azure.listSlots,
             listApplicationSettings: azure.listApplicationSettings,
             listApplicationSettingsSlot: azure.listApplicationSettingsSlot,
             getConfigurationSlot: azure.getConfigurationSlot,
@@ -45,6 +47,7 @@ describe("app settings and slot configuration loads", () => {
 
     beforeEach(() => {
         azure.get.mockReset();
+        azure.listSlots.mockReset();
         azure.listApplicationSettings.mockReset();
         azure.listApplicationSettingsSlot.mockReset();
         azure.getConfigurationSlot.mockReset();
@@ -104,5 +107,43 @@ describe("app settings and slot configuration loads", () => {
         await expect(service.reloadWebAppDetails(subscription, "rg", "app", "staging")).rejects.toMatchObject({
             name: "AbortError",
         });
+    });
+
+    it("loads the details of the slots in parallel and keeps the list order", async () => {
+        const started: string[] = [];
+        const releases: Array<() => void> = [];
+
+        azure.listSlots.mockReturnValue({
+            async *[Symbol.asyncIterator]() {
+                yield { name: "app/staging", id: "/slots/staging", tags: { env: "staging" } };
+                yield { name: "app/production", id: "/slots/production", tags: undefined };
+            },
+        } as never);
+        azure.listApplicationSettingsSlot.mockImplementation((_resourceGroup: string, _site: string, slotName: string) => {
+            started.push(slotName);
+
+            return new Promise((resolve) => {
+                releases.push(() => resolve({ properties: { SLOT: slotName } }));
+            });
+        });
+        azure.getConfigurationSlot.mockResolvedValue({ name: "config", properties: { linuxFxVersion: "DOTNET" } });
+
+        const loading = service.getSlotsAsync(subscription, "rg", "app");
+
+        // both slot loads are in flight before any of them answered: the second one did
+        // not wait for the settings of the first
+        await vi.waitFor(() => expect(started).toEqual(["staging", "production"]));
+        for (const release of releases) {
+            release();
+        }
+
+        const slots = await loading;
+
+        expect(slots.map((slot) => slot.name)).toEqual(["staging", "production"]);
+        expect(slots[0].armId).toBe("/slots/staging");
+        expect(slots[0].tags).toEqual({ env: "staging" });
+        expect(slots[0].environmentVariables).toEqual({ SLOT: "staging" });
+        expect(slots[1].tags).toBeNull();
+        expect(slots[1].configurationError).toBeUndefined();
     });
 });

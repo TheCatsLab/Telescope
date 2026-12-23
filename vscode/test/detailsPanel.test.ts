@@ -5,6 +5,8 @@ const vscodeState = vi.hoisted(() => ({
     title: "",
     created: 0,
     posted: [] as unknown[],
+    htmlWrites: 0,
+    reveals: [] as unknown[][],
     messageHandler: undefined as undefined | ((message: { type: string; text?: string }) => void),
     openExternal: vi.fn(),
 }));
@@ -16,7 +18,7 @@ vi.mock("vscode", () => ({
             vscodeState.title = title;
             return {
                 webview: {
-                    set html(value: string) { vscodeState.html = value; },
+                    set html(value: string) { vscodeState.html = value; vscodeState.htmlWrites += 1; },
                     get html() { return vscodeState.html; },
                     onDidReceiveMessage(handler: (message: { type: string; text?: string }) => void) {
                         vscodeState.messageHandler = handler;
@@ -28,7 +30,7 @@ vi.mock("vscode", () => ({
                     },
                 },
                 onDidDispose: () => ({ dispose() { /* unused */ } }),
-                reveal() { /* unused */ },
+                reveal(...args: unknown[]) { vscodeState.reveals.push(args); },
                 get title() { return vscodeState.title; },
                 set title(value: string) { vscodeState.title = value; },
             };
@@ -204,5 +206,61 @@ describe("details webview secrets and open", () => {
         expect(vscodeState.html).toContain("DATA.filter.highlightConfiguration ? regex : null");
         expect(vscodeState.html).toContain("DATA.filter.configurationCount");
         expect(vscodeState.html).toContain("DATA.filter.environmentCount");
+    });
+
+    it("does not re-render or take the focus when the selection lands on the resource already shown", () => {
+        const shown = resource("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Web/sites/selection-shown");
+
+        DetailsPanel.open(shown, undefined, {} as never);
+        vscodeState.htmlWrites = 0;
+        vscodeState.reveals.length = 0;
+
+        DetailsPanel.showSelection(shown, undefined, {} as never);
+        DetailsPanel.showSelection(shown, undefined, {} as never);
+
+        expect(vscodeState.htmlWrites).toBe(0);
+        expect(vscodeState.reveals).toEqual([]);
+    });
+
+    it("leaves the keyboard focus in the tree when the selection moves the panel to another resource", () => {
+        const first = resource("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Web/sites/selection-first");
+        const second = resource("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Web/sites/selection-second");
+
+        DetailsPanel.open(first, undefined, {} as never);
+        vscodeState.reveals.length = 0;
+
+        DetailsPanel.showSelection(second, undefined, {} as never);
+
+        expect(vscodeState.html).toContain("sites/selection-second");
+        // reveal(viewColumn, preserveFocus): the second argument keeps the focus where it is
+        expect(vscodeState.reveals).toHaveLength(1);
+        expect(vscodeState.reveals[0][1]).toBe(true);
+    });
+
+    it("keeps a failed retry on the resource it was clicked for", async () => {
+        const first = resource("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Web/sites/retry-first");
+        const second = resource("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Web/sites/retry-second");
+
+        DetailsPanel.open(first, undefined, {} as never);
+
+        let rejectReload: (error: Error) => void = () => undefined;
+        DetailsPanel.setReloader(() => new Promise<void>((_resolve, reject) => {
+            rejectReload = reject;
+        }));
+
+        vscodeState.messageHandler?.({ type: "retry-details" });
+
+        // the tree selection moves the open panel to another resource while the reload is in flight
+        DetailsPanel.showSelection(second, undefined, {} as never);
+        vscodeState.htmlWrites = 0;
+
+        rejectReload(Object.assign(new Error("denied"), { statusCode: 403 }));
+        await vi.waitFor(() => expect(first.configurationError).toBe("Access denied (403)"));
+
+        expect(second.configurationError).toBeUndefined();
+        expect(vscodeState.htmlWrites).toBe(0);
+        expect(vscodeState.html).toContain("sites/retry-second");
+
+        DetailsPanel.setReloader(async () => undefined);
     });
 });

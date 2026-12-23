@@ -100,4 +100,61 @@ describe("search index cancellation", () => {
         expect(rebuilt.map((node) => node.armId)).toEqual(["/apps/rg1", "/apps/rg2"]);
         expect(new Set(rebuilt.map((node) => node.armId)).size).toBe(rebuilt.length);
     });
+
+    it("streams the batches of the build in flight to a second search as well", async () => {
+        const service = new TelescopeService();
+        const app1 = app("app-1", "/apps/rg1");
+        const tenant = new ResourceNode("tenant", ResourceNodeType.Tenant);
+        const subscription = new ResourceNode("sub", ResourceNodeType.Subscription);
+        const group = new ResourceNode("rg1", ResourceNodeType.ResourceGroup);
+
+        let releaseGroup: (children: ResourceNode[]) => void = () => undefined;
+        let groupRequested = false;
+        const provider = {
+            getChildren: async (element?: ResourceNode): Promise<ResourceNode[]> => {
+                if (!element) {
+                    return [tenant];
+                }
+                if (element === tenant) {
+                    return [subscription];
+                }
+                if (element === subscription) {
+                    return [group];
+                }
+                groupRequested = true;
+
+                return new Promise<ResourceNode[]>((resolve) => {
+                    releaseGroup = resolve;
+                });
+            },
+        };
+
+        const controller = new SearchController(
+            service,
+            provider as never,
+            { message: undefined } as never,
+            {} as never,
+            { get: () => [], update: async () => undefined } as never,
+        );
+        const internal = controller as unknown as {
+            ensureIndex: (onBatch: (batch: ResourceNode[]) => void) => Promise<ResourceNode[]>;
+        };
+
+        const first: Array<Array<string>> = [];
+        const second: Array<Array<string>> = [];
+
+        const firstSearch = internal.ensureIndex((batch) => first.push(batch.map((node) => node.armId ?? node.id)));
+        await vi.waitFor(() => expect(groupRequested).toBe(true));
+
+        // the second search opens while the first build is still waiting for Azure
+        const secondSearch = internal.ensureIndex((batch) => second.push(batch.map((node) => node.armId ?? node.id)));
+        releaseGroup([app1]);
+
+        await expect(firstSearch).resolves.toHaveLength(1);
+        await expect(secondSearch).resolves.toHaveLength(1);
+
+        // the batch streamed into both picks, not only into the one that started the build
+        expect(first).toEqual([["/apps/rg1"]]);
+        expect(second).toEqual([["/apps/rg1"]]);
+    });
 });
