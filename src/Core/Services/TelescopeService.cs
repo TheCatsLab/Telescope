@@ -12,6 +12,7 @@ using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -607,6 +608,112 @@ internal class TelescopeService : IDisposable
         {
             RaiseLoadingCompleted(actionId);
         }
+    }
+
+    /// <summary>
+    /// The Key Vault vault with the given name in one of the subscriptions, or null when none of
+    /// them holds it; throws when no subscription could be asked at all.
+    /// Only the vault is asked for - the secrets of a vault are never requested
+    /// </summary>
+    /// <param name="vaultName">name of the vault, unique in Azure</param>
+    /// <param name="subscriptionIds">ARM ids of the subscriptions to look in ("/subscriptions/...")</param>
+    /// <param name="cancellationToken"></param>
+    public virtual async Task<KeyVaultInfo?> FindKeyVaultAsync(string vaultName, IEnumerable<string> subscriptionIds, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(vaultName))
+            return null;
+
+        using CancellationTokenSource sessionLink = CombineTokens(cancellationToken);
+        CancellationToken token = sessionLink.Token;
+
+        // the subscriptions are asked in parallel - the vault can sit in any of them, and a
+        // sequential walk would wait for every empty one - the gate bounds the requests
+        int listed = 0;
+        Exception firstFailure = null;
+
+        Task<KeyVaultInfo>[] lookups = subscriptionIds
+            .Select(async subscriptionId =>
+            {
+                try
+                {
+                    KeyVaultInfo vault = await FindKeyVaultInSubscriptionAsync(vaultName, subscriptionId, token).ConfigureAwait(false);
+
+                    Interlocked.Increment(ref listed);
+
+                    return vault;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    // a subscription that cannot be listed is skipped as long as another one answers
+                    Interlocked.CompareExchange(ref firstFailure, ex, null);
+
+                    return default;
+                }
+            })
+            .ToArray();
+
+        // a subscription without the vault answers with an empty ArmId
+        KeyVaultInfo found = (await Task.WhenAll(lookups).ConfigureAwait(false)).FirstOrDefault(vault => vault.ArmId is not null);
+
+        if (found.ArmId is null && listed == 0 && firstFailure is not null)
+            ExceptionDispatchInfo.Capture(firstFailure).Throw();
+
+        return found.ArmId is null ? null : found;
+    }
+
+    /// <summary>
+    /// The vault of the given name in a subscription, or an empty <see cref="KeyVaultInfo.ArmId" />
+    /// when it holds none
+    /// </summary>
+    private async Task<KeyVaultInfo> FindKeyVaultInSubscriptionAsync(string vaultName, string subscriptionId, CancellationToken cancellationToken)
+    {
+        // the type is the filter and the name is matched here: ARM documents `name` for eq, but
+        // not together with resourceType, and a subscription holds a handful of vaults at most
+        AsyncPageable<GenericResource> vaults = _armClient
+            .GetSubscriptionResource(new ResourceIdentifier(subscriptionId))
+            .GetGenericResourcesAsync(filter: "resourceType eq 'Microsoft.KeyVault/vaults'", cancellationToken: cancellationToken);
+
+        await _armGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await foreach (GenericResource vault in vaults.ConfigureAwait(false))
+            {
+                if (string.Equals(vault.Data.Name, vaultName, StringComparison.OrdinalIgnoreCase))
+                    return DescribeVault(vault.Data, vaultName);
+
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+        finally
+        {
+            _armGate.Release();
+        }
+
+        return default;
+    }
+
+    /// <summary>
+    /// The vault with its data plane address, which the portal needs to point at a secret; when
+    /// the management plane did not return the address, it is rebuilt from the name
+    /// </summary>
+    private static KeyVaultInfo DescribeVault(GenericResourceData vault, string vaultName)
+    {
+        string vaultUri = null;
+
+        try
+        {
+            vaultUri = vault.Properties is null ? null : JObject.Parse(vault.Properties.ToString())["vaultUri"]?.ToString();
+        }
+        catch (Newtonsoft.Json.JsonException)
+        {
+            // an address the management plane did not deliver is rebuilt from the name below
+        }
+
+        return new KeyVaultInfo(vault.Id.ToString(), vaultUri ?? $"https://{vaultName}.vault.azure.net/");
     }
 
     /// <summary>

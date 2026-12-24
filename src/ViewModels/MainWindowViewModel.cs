@@ -67,6 +67,11 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
     private bool _isFilterDataLoading;
     private bool _isSearchPending;
 
+    // the Key Vault vaults resolved from the references among the environment variables, by
+    // vault name: the next click on the same vault does not ask Azure again; used on the UI
+    // thread only
+    private readonly Dictionary<string, KeyVaultInfo> _keyVaults = new(StringComparer.OrdinalIgnoreCase);
+
     // the input of the last filter pass that failed: nothing more will happen for it, so the
     // search progress must stop instead of promising a search that is over
     private SearchState? _failedSearchState;
@@ -120,6 +125,7 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         CopyNodeNameCommand = new RelayCommand(CanCopyNode, OnCopyNodeName);
         CopyNodeArmIdCommand = new RelayCommand(CanCopyNodeArmId, OnCopyNodeArmId);
         OpenResourceCommand = new RelayCommand(CanOpenResource, OnOpenResource);
+        OpenKeyVaultSecretCommand = new AsyncRelayCommand(OnOpenKeyVaultSecretAsync, CanOpenKeyVaultSecret);
         RefreshCommand = new RelayCommand(CanRefresh, OnRefresh);
         CancelLoadingCommand = new RelayCommand(CanCancelLoading, OnCancelLoading);
         ExpandAllCommand = new RelayCommand((p) => true, OnExpandAll);
@@ -163,6 +169,7 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
     public RelayCommand CopyNodeNameCommand { get; }
     public RelayCommand CopyNodeArmIdCommand { get; }
     public RelayCommand OpenResourceCommand { get; }
+    public AsyncRelayCommand OpenKeyVaultSecretCommand { get; }
     public RelayCommand RefreshCommand { get; }
     public RelayCommand CancelLoadingCommand { get; }
     public RelayCommand ExpandAllCommand { get; }
@@ -1683,6 +1690,74 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         {
             ex.LogAsync().Forget();
         }
+    }
+
+    private bool CanOpenKeyVaultSecret(object obj)
+    {
+        return KeyVaultReference.Parse(obj as string).HasValue;
+    }
+
+    /// <summary>
+    /// Opens the secret a Key Vault reference points to in the Azure portal, on the page of its
+    /// versions. The vault is looked up through the management plane by its name alone - the
+    /// secret is shown by the portal, the extension never reads it
+    /// </summary>
+    /// <param name="obj">the stored value: a Key Vault reference</param>
+    private async Task OnOpenKeyVaultSecretAsync(object obj)
+    {
+        KeyVaultReference? parsed = KeyVaultReference.Parse(obj as string);
+
+        if (!parsed.HasValue)
+            return;
+
+        KeyVaultReference reference = parsed.Value;
+
+        if (!_keyVaults.TryGetValue(reference.VaultName, out KeyVaultInfo vault))
+        {
+            KeyVaultInfo? found;
+
+            try
+            {
+                found = await _telescopeService.FindKeyVaultAsync(reference.VaultName, SubscriptionArmIds());
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                await ShowWarningInfoBarAsync($"Could not look up the Key Vault '{reference.VaultName}': {LoadFailure.Describe(ex)}");
+
+                return;
+            }
+
+            if (!found.HasValue)
+            {
+                await ShowWarningInfoBarAsync($"Key Vault '{reference.VaultName}' was not found in the subscriptions loaded in the tree.");
+
+                return;
+            }
+
+            vault = found.Value;
+            _keyVaults[reference.VaultName] = vault;
+        }
+
+        try
+        {
+            // disposing only releases the local process handle, it does not kill the browser
+            using var process = Process.Start(new ProcessStartInfo(reference.ToPortalUrl(AzurePortalDomain, vault.ArmId, vault.VaultUri)));
+        }
+        catch (Exception ex)
+        {
+            ex.LogAsync().Forget();
+        }
+    }
+
+    private IEnumerable<string> SubscriptionArmIds()
+    {
+        return ResourceNodes
+            .Where(node => node.Type == ResourceNodeType.Subscription && !string.IsNullOrEmpty(node.ArmId))
+            .Select(node => node.ArmId);
     }
 
     /// <summary>

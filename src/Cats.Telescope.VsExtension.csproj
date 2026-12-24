@@ -79,6 +79,7 @@
     <Compile Include="Core\Converters\EnumValueToVisibilityConverter.cs" />
     <Compile Include="Core\Converters\FilterOptionFlagConverter.cs" />
     <Compile Include="Core\Converters\JsonToDocumentConverter.cs" />
+    <Compile Include="Core\Converters\KeyVaultReferenceConverter.cs" />
     <Compile Include="Core\Converters\NodeTypeToSvgImageConverter.cs" />
     <Compile Include="Core\Converters\NullToCollapsedConverter.cs" />
     <Compile Include="Core\Converters\PathDataToGeometryConverter.cs" />
@@ -93,6 +94,7 @@
     <Compile Include="Core\Models\AzureFunctionInfo.cs" />
     <Compile Include="Core\Models\AzureLogicAppInfo.cs" />
     <Compile Include="Core\Models\DeploymentSlotInfo.cs" />
+    <Compile Include="Core\Models\KeyVaultInfo.cs" />
     <Compile Include="Core\Models\FilterMatchViewModel.cs" />
     <Compile Include="Core\Models\NodeFilter.cs" />
     <Compile Include="Core\Models\NodeFilterMatcher.cs" />
@@ -111,6 +113,7 @@
     <Compile Include="Core\Utils\DetailsPaneState.cs" />
     <Compile Include="Core\Utils\HighlightPaintQueue.cs" />
     <Compile Include="Core\Utils\InfoBarService.cs" />
+    <Compile Include="Core\Utils\KeyVaultReference.cs" />
     <Compile Include="Core\Utils\LoadFailure.cs" />
     <Compile Include="Core\Utils\LruCache.cs" />
     <Compile Include="Core\Utils\MatchMarkRows.cs" />
