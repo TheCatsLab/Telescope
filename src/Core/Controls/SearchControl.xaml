@@ -72,6 +72,59 @@
             <Setter Property="Width" Value="25" />
             <Setter Property="Height" Value="25" />
         </Style>
+
+        <!-- the progress strip under the search box, shown while the tree catches up with the
+             text in the box: a short segment crossing the full width again and again -->
+        <ControlTemplate x:Key="SearchProgressStrip" TargetType="Control">
+            <!-- the segment travels over the 100 units of the canvas and the Viewbox stretches
+                 the canvas to the actual width, so a crossing looks the same at every width -->
+            <Viewbox Stretch="Fill">
+                <Canvas Width="100" Height="3" ClipToBounds="True">
+                    <Border Width="30"
+                            Height="3"
+                            Background="{DynamicResource {x:Static vsshell:VsBrushes.AccentBorderKey}}">
+                        <Border.RenderTransform>
+                            <TranslateTransform X="-30" />
+                        </Border.RenderTransform>
+                        <!-- The strip itself always sits under the box; only the segment comes
+                             and goes. A strip that is collapsed while idle gets its template
+                             built the moment it is shown, and the storyboard would start
+                             before the segment has its transform (XamlParseException).
+                             The segment moves only while it is shown: a Forever clock
+                             started on Loaded kept ticking for a collapsed strip for as long as
+                             the tool window lived. The Triggers of an element take EventTriggers
+                             only, a property trigger has to live in a Style. -->
+                        <Border.Style>
+                            <Style TargetType="Border">
+                                <Setter Property="Visibility" Value="Hidden" />
+                                <Style.Triggers>
+                                    <!-- the strip carries IsSearchRunning of the search control in its Tag -->
+                                    <DataTrigger Binding="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" Value="True">
+                                        <Setter Property="Visibility" Value="Visible" />
+                                    </DataTrigger>
+                                    <Trigger Property="IsVisible" Value="True">
+                                        <Trigger.EnterActions>
+                                            <BeginStoryboard x:Name="SearchProgressSlide">
+                                                <Storyboard>
+                                                    <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)"
+                                                                     From="-30"
+                                                                     To="100"
+                                                                     Duration="0:0:1.2"
+                                                                     RepeatBehavior="Forever" />
+                                                </Storyboard>
+                                            </BeginStoryboard>
+                                        </Trigger.EnterActions>
+                                        <Trigger.ExitActions>
+                                            <RemoveStoryboard BeginStoryboardName="SearchProgressSlide" />
+                                        </Trigger.ExitActions>
+                                    </Trigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Border.Style>
+                    </Border>
+                </Canvas>
+            </Viewbox>
+        </ControlTemplate>
     </UserControl.Resources>
 
     <Grid>
@@ -86,6 +139,17 @@
                   Padding="2"
                   ItemsSource="{Binding Path=Queries, RelativeSource={RelativeSource AncestorType=controls:SearchControl}}"
                   Margin="0,5" />
+
+        <!-- sits in the bottom margin of the box, right under its border, and takes no part
+             in the box's layout: an empty strip 3 px high whether a search is on or not -->
+        <Control x:Name="PART_SearchProgress"
+                 Grid.Column="0"
+                 Height="3"
+                 Margin="1,0,1,2"
+                 VerticalAlignment="Bottom"
+                 IsHitTestVisible="False"
+                 Tag="{Binding IsSearchRunning, RelativeSource={RelativeSource AncestorType=controls:SearchControl}}"
+                 Template="{StaticResource SearchProgressStrip}" />
 
         <StackPanel x:Name="PART_SearchControlButtons" 
                     Margin="0,5,20,5"

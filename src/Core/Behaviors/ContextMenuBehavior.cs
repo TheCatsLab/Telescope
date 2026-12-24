@@ -103,6 +103,16 @@ public static class ContextMenuBehavior
 
         menu.ClearValue(FrameworkElement.DataContextProperty);
         menu.PlacementTarget = null;
+
+        // The command WPF queued at Render has run by now. A stamped CommandParameter is
+        // a local value the close cannot wipe: on the shared tree menu it kept the last
+        // right-clicked node, and with it that node's whole subtree, alive until the next
+        // copy. The next open stamps the items again.
+        foreach (object child in menu.Items)
+        {
+            if (child is MenuItem menuItem && !string.IsNullOrEmpty(GetMember(menuItem)))
+                menuItem.ClearValue(MenuItem.CommandParameterProperty);
+        }
     }
 
     #endregion

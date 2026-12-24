@@ -33,7 +33,7 @@ function subscription(id: string, tenantId: string): SubscriptionInfo {
 }
 
 describe("tree load cancellation and refresh", () => {
-    it("does not cache an empty child list when a load is cancelled", async () => {
+    it("does not cache an empty child list when a load is cancelled, and still says so", async () => {
         let rejectLoad: (error: Error) => void = () => undefined;
         const service = {
             getSubscriptionsAsync: () => new Promise<SubscriptionInfo[]>((_resolve, reject) => {
@@ -45,7 +45,12 @@ describe("tree load cancellation and refresh", () => {
 
         const loading = provider.getChildren(tenant);
         rejectLoad(abortError());
-        await expect(loading).resolves.toEqual([]);
+        const cancelled = await loading;
+
+        // the row says the load was cancelled and offers the retry; nothing is cached
+        expect(cancelled.map((node) => node.type)).toEqual([ResourceNodeType.Error]);
+        expect(cancelled[0].label).toMatch(/cancelled/i);
+        expect(cancelled[0].parent).toBe(tenant);
         expect(tenant.children).toBeUndefined();
 
         service.getSubscriptionsAsync = () => Promise.resolve([subscription("sub-a", "tenant-a")]);

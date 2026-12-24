@@ -42,6 +42,9 @@ vi.mock("vscode", () => ({
 import * as vscode from "vscode";
 
 import { TelescopeService } from "../src/azure/telescopeService";
+import { FilterBy } from "../src/filtering/filterBy";
+import { PATTERN_TOO_COMPLEX } from "../src/filtering/safeRegex";
+import { ResourceNode, ResourceNodeType } from "../src/models/resourceNode";
 import { SearchController } from "../src/search/searchController";
 
 afterEach(() => {
@@ -170,5 +173,37 @@ describe("search quick pick lifecycle", () => {
         expect(vscodeState.update).toHaveBeenCalledWith("useRegex", true, vscode.ConfigurationTarget.Global);
         expect(vscodeState.warn).toHaveBeenCalledWith(expect.stringContaining("useRegex"));
         expect(vscodeState.warn).toHaveBeenCalledWith(expect.stringContaining("restricted"));
+    });
+
+    it("clears the too-complex notice once the query is fine again", () => {
+        vi.useFakeTimers();
+        const treeView = { message: undefined as string | undefined };
+        const search = new SearchController(
+            new TelescopeService(),
+            {
+                getChildren: async () => [],
+                applyTreeFilter: () => undefined,
+                expandFilteredMatches: () => undefined,
+            } as never,
+            treeView as never,
+            {} as never,
+            { get: () => [], update: async () => undefined } as never,
+        );
+        const pick = fakePick();
+        pick.value = "app";
+        pick.placeholder = PATTERN_TOO_COMPLEX;
+        treeView.message = PATTERN_TOO_COMPLEX;
+
+        const resource = new ResourceNode("app-service", ResourceNodeType.WebService);
+        const internal = search as unknown as {
+            applyFilter: (quickPick: FakePick, index: ResourceNode[], state: { useRegex: boolean; matchCase: boolean; scopes: number }) => void;
+        };
+
+        internal.applyFilter(pick, [resource], { useRegex: false, matchCase: false, scopes: FilterBy.ResourceName });
+
+        // the notice belonged to the earlier pattern; the results are the new query's
+        expect(pick.placeholder).toBe("Search across 1 loaded resources…");
+        expect(treeView.message).toBeUndefined();
+        expect(pick.itemWrites).toBe(1);
     });
 });

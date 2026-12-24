@@ -65,6 +65,16 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
     private bool _showEnvironmentVariableValues;
     private bool _appliedIsRegex;
     private bool _isFilterDataLoading;
+    private bool _isSearchPending;
+
+    // the Key Vault vaults resolved from the references among the environment variables, by
+    // vault name: the next click on the same vault does not ask Azure again; used on the UI
+    // thread only
+    private readonly Dictionary<string, KeyVaultInfo> _keyVaults = new(StringComparer.OrdinalIgnoreCase);
+
+    // the input of the last filter pass that failed: nothing more will happen for it, so the
+    // search progress must stop instead of promising a search that is over
+    private SearchState? _failedSearchState;
 
     // the filter pass queue: a running pass flips _isFiltering, the requests arriving
     // meanwhile are parked in the pending slots and drained when the pass completes;
@@ -115,6 +125,7 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         CopyNodeNameCommand = new RelayCommand(CanCopyNode, OnCopyNodeName);
         CopyNodeArmIdCommand = new RelayCommand(CanCopyNodeArmId, OnCopyNodeArmId);
         OpenResourceCommand = new RelayCommand(CanOpenResource, OnOpenResource);
+        OpenKeyVaultSecretCommand = new AsyncRelayCommand(OnOpenKeyVaultSecretAsync, CanOpenKeyVaultSecret);
         RefreshCommand = new RelayCommand(CanRefresh, OnRefresh);
         CancelLoadingCommand = new RelayCommand(CanCancelLoading, OnCancelLoading);
         ExpandAllCommand = new RelayCommand((p) => true, OnExpandAll);
@@ -158,6 +169,7 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
     public RelayCommand CopyNodeNameCommand { get; }
     public RelayCommand CopyNodeArmIdCommand { get; }
     public RelayCommand OpenResourceCommand { get; }
+    public AsyncRelayCommand OpenKeyVaultSecretCommand { get; }
     public RelayCommand RefreshCommand { get; }
     public RelayCommand CancelLoadingCommand { get; }
     public RelayCommand ExpandAllCommand { get; }
@@ -195,6 +207,7 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
             _selectedFilterOptions = value;
             RaisePropertyChanged();
             RaiseFilterSettingsChanged();
+            UpdateSearchPending();
 
             // the scope chips and the options popup checkboxes apply live:
             // the current search is re-run as soon as the scopes change
@@ -285,6 +298,24 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
     }
 
     /// <summary>
+    /// True while the tree does not reflect the search box yet: the text or an option has
+    /// changed and the pass for it is still waiting for the debounce or running. The search
+    /// box shows its progress strip for exactly that long
+    /// </summary>
+    public bool IsSearchPending
+    {
+        get => _isSearchPending;
+        private set
+        {
+            if (_isSearchPending == value)
+                return;
+
+            _isSearchPending = value;
+            RaisePropertyChanged();
+        }
+    }
+
+    /// <summary>
     /// Filter scopes the user can enable right from the empty state to widen the search
     /// </summary>
     public IEnumerable<ScopeSuggestion> ScopeSuggestions
@@ -321,6 +352,7 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
             _isCaseSensitive = value;
             RaisePropertyChanged();
             RaiseFilterSettingsChanged();
+            UpdateSearchPending();
         }
     }
 
@@ -381,6 +413,7 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         {
             _useRegex = value;
             RaisePropertyChanged();
+            UpdateSearchPending();
         }
     }
 
@@ -396,6 +429,7 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         {
             _searchText = value;
             RaisePropertyChanged();
+            UpdateSearchPending();
         }
     }
 
@@ -560,9 +594,24 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
             _isFiltering = true;
         }
 
+        if (!forceReapply)
+        {
+            // a new request is a retry of an input that failed before
+            _failedSearchState = null;
+        }
+
+        UpdateSearchPending();
+
         try
         {
             await OnFilterCoreAsync(filterOptions, forceReapply);
+        }
+        catch
+        {
+            // InvokeFilter's Forget() still swallows it; the progress strip only has to stop
+            _failedSearchState = new SearchState(
+                filterOptions.QueryText, SelectedFilterOptions, filterOptions.StringComparison, filterOptions.UseRegex);
+            throw;
         }
         finally
         {
@@ -578,6 +627,8 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
                 _pendingReapply = false;
             }
 
+            UpdateSearchPending();
+
             if (pending != null)
             {
                 await RunFilterAsync(pending, forceReapply: false);
@@ -587,6 +638,48 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
                 await RunFilterAsync(BuildAppliedFilterOptions(), forceReapply: true);
             }
         }
+    }
+
+    /// <summary>
+    /// Recalculates <see cref="IsSearchPending"/>: the tree has caught up when the applied
+    /// search asks for the same thing as the box. The input properties change on the UI
+    /// thread; the load-completion re-applies can reach here from another thread and are
+    /// sent there first
+    /// </summary>
+    private void UpdateSearchPending()
+    {
+        if (Application.Current is { } application && !application.Dispatcher.CheckAccess())
+        {
+            ThreadHelper.JoinableTaskFactory.Run(async () =>
+            {
+                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+
+                UpdateSearchPending();
+            });
+
+            return;
+        }
+
+        bool running;
+
+        lock (_filterQueueSync)
+        {
+            running = _isFiltering;
+        }
+
+        IsSearchPending = SearchSync.IsPending(CurrentSearchState(), AppliedSearchState(), _failedSearchState, running);
+    }
+
+    private SearchState CurrentSearchState()
+    {
+        StringComparison comparison = IsCaseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+
+        return new SearchState(SearchText, SelectedFilterOptions, comparison, UseRegex);
+    }
+
+    private SearchState AppliedSearchState()
+    {
+        return new SearchState(_appliedSearchQueryText, _appliedFilterOption, _appliedStringComparison, _appliedIsRegex);
     }
 
     /// <summary>
@@ -621,8 +714,11 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
 
         try
         {
-            // snapshot the tree for the background pass
+            // snapshot the tree for the background pass, on the UI thread: the child
+            // collections change as the nodes stream in, and a worker enumerating them
+            // at the same time is a race
             List<ResourceNode> roots = ResourceNodes.ToList();
+            List<ResourceNode> nodes = SnapshotTree(roots);
 
             Dictionary<ResourceNode, NodeFilterResult> matches = new();
 
@@ -640,20 +736,20 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
 
                 // the configuration and the app settings are lazy, so the scopes that read
                 // them must materialize the payload before the matching pass starts
-                await EnsureFilterDataAsync(roots, filter, reportProgress: reportsDataProgress);
+                await EnsureFilterDataAsync(nodes, filter, reportProgress: reportsDataProgress);
 
-                // the matching is the expensive part - it runs off the UI thread;
-                // the nodes are only read here, nothing is mutated
-                await Task.Run(() =>
-                {
-                    foreach (ResourceNode root in roots)
-                    {
-                        foreach (ResourceNode node in root.Descendants())
-                        {
-                            matches[node] = node.MatchesCount(filter);
-                        }
-                    }
-                });
+                // the matching is the expensive part - it runs off the UI thread, a partition
+                // per core: a data-scope search scans the configuration of every app, seconds
+                // of sequential work on a large tree. Only the snapshot is read here.
+                NodeFilterResult[] results = new NodeFilterResult[nodes.Count];
+
+                // built up front: the lazy field of the filter is not meant for many threads
+                _ = filter.Matcher;
+
+                await Task.Run(() => Parallel.For(0, nodes.Count, i => results[i] = nodes[i].MatchesCount(filter)));
+
+                for (int i = 0; i < nodes.Count; i++)
+                    matches[nodes[i]] = results[i];
             }
 
             // apply the results on the UI thread
@@ -714,13 +810,14 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
     /// <summary>
     /// Materializes the node payload(s) that the active filter scopes are going to read;
     /// both are lazy, so without this pre-pass a data/app-settings search would see null.
+    /// <paramref name="nodes"/> is a snapshot of the tree taken on the UI thread.
     /// The loads are independent, so they run concurrently off the UI thread - the ARM gate
     /// in the service caps the concurrency, turning the round-trips into ~8 parallel lanes
     /// instead of one sequential request chain.
     /// When <paramref name="reportProgress"/> is set, the scope chips show a spinner while
     /// the loads are running
     /// </summary>
-    private async Task EnsureFilterDataAsync(List<ResourceNode> roots, NodeFilter filter, bool reportProgress = false)
+    private async Task EnsureFilterDataAsync(List<ResourceNode> nodes, NodeFilter filter, bool reportProgress = false)
     {
         bool loadData = filter.FilterByOptions.HasFlag(FilterBy.ResourceData);
         bool loadEnvironmentVariables =
@@ -730,16 +827,12 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         if (!loadData && !loadEnvironmentVariables)
             return;
 
-        List<ResourceNode> nodes = new();
-        foreach (ResourceNode root in roots)
-            nodes.AddRange(root.Descendants());
-
         if (reportProgress && nodes.Count > 0)
             IsFilterDataLoading = true;
 
         await Task.Run(() =>
         {
-            List<Task> loads = new(nodes.Count);
+            List<Task> loads = new(nodes.Count * 2);
 
             foreach (ResourceNode node in nodes)
             {
@@ -896,6 +989,7 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         _isDisposed = true;
 
         SetLoadingStatusTimerEnabled(false);
+        IsSearchPending = false;
 
         _telescopeService.LoadingStarted -= TelescopeService_LoadingStarted;
         _telescopeService.LoadingCompleted -= TelescopeService_LoadingCompleted;
@@ -1330,9 +1424,24 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
             !SelectedFilterOptions.HasFlag(FilterBy.ResourceEnvironmentVariableValues))
             return;
 
-        List<ResourceNode> roots = ResourceNodes.ToList();
+        List<ResourceNode> nodes = SnapshotTree(ResourceNodes.ToList());
 
-        EnsureFilterDataAsync(roots, new NodeFilter { FilterByOptions = SelectedFilterOptions }).Forget();
+        EnsureFilterDataAsync(nodes, new NodeFilter { FilterByOptions = SelectedFilterOptions }).Forget();
+    }
+
+    /// <summary>
+    /// Lists every node under <paramref name="roots"/>, placeholders included.
+    /// Call on the UI thread: the child collections change as the nodes stream in, and a
+    /// worker enumerating them at the same time is a race
+    /// </summary>
+    private static List<ResourceNode> SnapshotTree(List<ResourceNode> roots)
+    {
+        List<ResourceNode> nodes = new();
+
+        foreach (ResourceNode root in roots)
+            nodes.AddRange(root.Descendants());
+
+        return nodes;
     }
 
     /// <summary>
@@ -1351,7 +1460,8 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         {
             foreach (ResourceNode node in subscription.Descendants())
             {
-                if (node.IsContainerNode || node.Type == ResourceNodeType.Empty || node.Type == ResourceNodeType.GenericResource)
+                // placeholders and retry links are not apps
+                if (node.IsContainerNode || node.Type == ResourceNodeType.Empty || node.Type == ResourceNodeType.Error || node.Type == ResourceNodeType.GenericResource)
                     continue;
 
                 totalApps++;
@@ -1433,11 +1543,9 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
 
     #region Event Handlers
 
-    private void TelescopeService_LoadingCompleted(object sender, Guid actionId)
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "VSTHRD100:Avoid async void methods", Justification = "Async event handler")]
+    private async void TelescopeService_LoadingCompleted(object sender, Guid actionId)
     {
-        if (_isDisposed)
-            return;
-
         bool removed;
         bool becameIdle;
 
@@ -1451,10 +1559,33 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         if (!becameIdle)
             return;
 
-        Free();
-        ReApplyFilterToLoadedNodes();
-        UpdateFilterFeedback();
-        WarmUpFilterData();
+        // loadings complete on worker threads, the tree read below is owned by the UI thread
+        await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+
+        try
+        {
+            if (_isDisposed)
+                return;
+
+            lock (_loadingsSync)
+            {
+                // a loading that started while the switch was pending owns the busy state
+                // now; its own completion brings the tree up to date
+                becameIdle = _activeLoadings.Count == 0;
+            }
+
+            if (!becameIdle)
+                return;
+
+            Free();
+            ReApplyFilterToLoadedNodes();
+            UpdateFilterFeedback();
+            WarmUpFilterData();
+        }
+        catch (Exception ex)
+        {
+            ex.LogAsync().Forget();
+        }
     }
 
     private void TelescopeService_LoadingStarted(object sender, Guid actionId)
@@ -1559,6 +1690,74 @@ internal class MainWindowViewModel : ViewModelBase, IDisposable
         {
             ex.LogAsync().Forget();
         }
+    }
+
+    private bool CanOpenKeyVaultSecret(object obj)
+    {
+        return KeyVaultReference.Parse(obj as string).HasValue;
+    }
+
+    /// <summary>
+    /// Opens the secret a Key Vault reference points to in the Azure portal, on the page of its
+    /// versions. The vault is looked up through the management plane by its name alone - the
+    /// secret is shown by the portal, the extension never reads it
+    /// </summary>
+    /// <param name="obj">the stored value: a Key Vault reference</param>
+    private async Task OnOpenKeyVaultSecretAsync(object obj)
+    {
+        KeyVaultReference? parsed = KeyVaultReference.Parse(obj as string);
+
+        if (!parsed.HasValue)
+            return;
+
+        KeyVaultReference reference = parsed.Value;
+
+        if (!_keyVaults.TryGetValue(reference.VaultName, out KeyVaultInfo vault))
+        {
+            KeyVaultInfo? found;
+
+            try
+            {
+                found = await _telescopeService.FindKeyVaultAsync(reference.VaultName, SubscriptionArmIds());
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                await ShowWarningInfoBarAsync($"Could not look up the Key Vault '{reference.VaultName}': {LoadFailure.Describe(ex)}");
+
+                return;
+            }
+
+            if (!found.HasValue)
+            {
+                await ShowWarningInfoBarAsync($"Key Vault '{reference.VaultName}' was not found in the subscriptions loaded in the tree.");
+
+                return;
+            }
+
+            vault = found.Value;
+            _keyVaults[reference.VaultName] = vault;
+        }
+
+        try
+        {
+            // disposing only releases the local process handle, it does not kill the browser
+            using var process = Process.Start(new ProcessStartInfo(reference.ToPortalUrl(AzurePortalDomain, vault.ArmId, vault.VaultUri)));
+        }
+        catch (Exception ex)
+        {
+            ex.LogAsync().Forget();
+        }
+    }
+
+    private IEnumerable<string> SubscriptionArmIds()
+    {
+        return ResourceNodes
+            .Where(node => node.Type == ResourceNodeType.Subscription && !string.IsNullOrEmpty(node.ArmId))
+            .Select(node => node.ArmId);
     }
 
     /// <summary>

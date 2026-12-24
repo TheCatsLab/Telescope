@@ -136,6 +136,8 @@ public class MenuCopyTimingTests
             Assert.DoesNotContain("staging", clipboard);
             Assert.Null(menu.PlacementTarget);
             Assert.Equal(DependencyProperty.UnsetValue, menu.ReadLocalValue(FrameworkElement.DataContextProperty));
+            // the stamped secret does not outlive the command that needed it
+            Assert.Null(item.CommandParameter);
         });
     }
 
@@ -187,20 +189,27 @@ public class MenuCopyTimingTests
             Assert.DoesNotContain("secret-value", clipboard);
             Assert.DoesNotContain("app-id", clipboard);
             Assert.DoesNotContain("staging", clipboard);
-            Assert.Equal("secret-value", valueItem.CommandParameter);
+
+            // The stamp only bridges the close and the Render command: after that the
+            // shared menu must not keep the copied values (or the tree node) alive.
+            Assert.Null(nameItem.CommandParameter);
+            Assert.Null(valueItem.CommandParameter);
         });
     }
 
     [Fact]
-    public void ClosedMenu_KeepsTheTreeNodeForCopyName()
+    public void ClosedMenu_HandsTheTreeNodeToTheCommand_ThenReleasesIt()
     {
         Sta.Run(() =>
         {
+            object received = null;
+            var command = new RecordingCommand(parameter => received = parameter);
+
             var row = new TreeRow();
             var target = new ContentControl { DataContext = row };
             var menu = new ContextMenu();
             ContextMenuBehavior.SetClearPlacementTargetOnClose(menu, true);
-            var item = new MenuItem { Header = "Copy name" };
+            var item = new MenuItem { Header = "Copy name", Command = command };
             item.SetBinding(MenuItem.CommandParameterProperty, new Binding());
             ContextMenuBehavior.SetMember(item, ContextMenuRow.Row);
             menu.Items.Add(item);
@@ -213,9 +222,23 @@ public class MenuCopyTimingTests
 
             menu.RaiseEvent(new RoutedEventArgs(ContextMenu.OpenedEvent, menu));
             menu.RaiseEvent(new RoutedEventArgs(ContextMenu.ClosedEvent, menu));
+
+            // WPF raises Click at Render: the node is still stamped for the command,
+            // and the release queued at Input has not run yet
+            Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
+            {
+                command.Execute(item.CommandParameter);
+            }));
+
+            Pump(DispatcherPriority.Render);
+
+            Assert.Same(row, received);
+            Assert.Same(row, item.CommandParameter);
+
+            // Input: the shared menu lets the node go
             Pump(DispatcherPriority.ApplicationIdle);
 
-            Assert.Same(row, item.CommandParameter);
+            Assert.Null(item.CommandParameter);
         });
     }
 

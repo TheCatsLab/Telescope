@@ -3,6 +3,7 @@ using Cats.Telescope.VsExtension.Core.Models;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Threading.Tasks;
 using Xunit;
 
@@ -170,6 +171,49 @@ public class NodeFilterMatcherTests
         NodeFilterResult result = NodeFilterMatcher.MatchesCount("a.c", null, null, null, filter);
 
         Assert.True(result.Success);
+    }
+
+    #endregion
+
+    #region Literal search counts
+
+    [Theory]
+    [InlineData("abababab", "abab", 2)] // the second hit starts where the first one ends
+    [InlineData("aaa", "aa", 1)]         // an overlapping hit is not counted twice
+    [InlineData("production-production", "production", 2)]
+    [InlineData("nothing in here", "prod", 0)]
+    public void MatchesCount_LiteralSearch_CountsNonOverlappingHits(string data, string searchText, int expected)
+    {
+        NodeFilter filter = MakeFilter(searchText, FilterBy.ResourceData);
+
+        NodeFilterResult result = NodeFilterMatcher.MatchesCount(ResourceId, data, null, null, filter);
+
+        Assert.Equal(expected, result.DataCount);
+        Assert.False(filter.PatternTimedOut);
+    }
+
+    [Fact]
+    public void MatchesCount_LiteralSearch_IgnoresCaseOutsideTheCurrentCulture()
+    {
+        // a literal search folds the case ordinally: under the Turkish culture the regex
+        // engine read "I" as the dotless "ı", and the same search found different hits
+        // depending on where Visual Studio ran
+        CultureInfo original = CultureInfo.CurrentCulture;
+
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("tr-TR");
+
+            NodeFilter filter = MakeFilter("i", FilterBy.ResourceData);
+
+            NodeFilterResult result = NodeFilterMatcher.MatchesCount(ResourceId, "I", null, null, filter);
+
+            Assert.Equal(1, result.DataCount);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = original;
+        }
     }
 
     #endregion

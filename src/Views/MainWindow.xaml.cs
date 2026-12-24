@@ -2,6 +2,7 @@ using Cats.Telescope.VsExtension.Core;
 using Cats.Telescope.VsExtension.Core.Controls.AvalonEdit;
 using Cats.Telescope.VsExtension.Core.Enums;
 using Cats.Telescope.VsExtension.Core.Extensions;
+using Cats.Telescope.VsExtension.Core.Models;
 using Cats.Telescope.VsExtension.Core.Settings;
 using Cats.Telescope.VsExtension.Core.Utils;
 using Cats.Telescope.VsExtension.ViewModels;
@@ -588,14 +589,27 @@ public partial class MainWindowControl : UserControl, IDisposable
         int totalLines = Math.Max(1, document.LineCount);
         Brush markBrush = (Brush)FindResource("HighlightBrush");
 
+        // one mark per row of the strip, however many hits share it: a common term in a
+        // large document has thousands of hits, and a visual per hit rebuilt the whole
+        // strip (a Rectangle, a ToolTip and a handler each) on every refresh
+        HashSet<double> drawnRows = new();
+
         foreach (MarkSpan match in matches)
         {
+            if (drawnRows.Count >= MatchMarkRows.RowCount(usableHeight))
+                break;
+
             int lineNumber = document.GetLineByOffset(match.Index).LineNumber;
+
+            double top = MatchMarkRows.RowTop(lineNumber, totalLines, usableHeight);
+
+            if (!drawnRows.Add(top))
+                continue;
 
             System.Windows.Shapes.Rectangle mark = new()
             {
                 Width = 5,
-                Height = 3,
+                Height = MatchMarkRows.MarkHeight,
                 RadiusX = 1,
                 RadiusY = 1,
                 Fill = markBrush,
@@ -604,7 +618,7 @@ public partial class MainWindowControl : UserControl, IDisposable
                 Tag = match
             };
 
-            Canvas.SetTop(mark, Math.Min(lineNumber / (double)totalLines * usableHeight, usableHeight));
+            Canvas.SetTop(mark, top);
             Canvas.SetLeft(mark, 0);
 
             mark.MouseLeftButtonDown += MatchMark_Click;
@@ -767,6 +781,9 @@ public partial class MainWindowControl : UserControl, IDisposable
         int totalItems = Math.Max(1, ranges.Count);
         Brush markBrush = (Brush)FindResource("HighlightBrush");
 
+        // one mark per row of the strip: several hits inside one item share its mark
+        HashSet<double> drawnRows = new();
+
         foreach (MarkSpan match in result.Spans)
         {
             int ownerIndex = 0;
@@ -779,10 +796,15 @@ public partial class MainWindowControl : UserControl, IDisposable
                     break;
             }
 
+            double top = MatchMarkRows.RowTop(ownerIndex + 0.5, totalItems, usableHeight);
+
+            if (!drawnRows.Add(top))
+                continue;
+
             System.Windows.Shapes.Rectangle mark = new()
             {
                 Width = 5,
-                Height = 3,
+                Height = MatchMarkRows.MarkHeight,
                 RadiusX = 1,
                 RadiusY = 1,
                 Fill = markBrush,
@@ -790,7 +812,7 @@ public partial class MainWindowControl : UserControl, IDisposable
                 ToolTip = match.Value,
             };
 
-            Canvas.SetTop(mark, Math.Min((ownerIndex + 0.5) / totalItems * usableHeight, usableHeight));
+            Canvas.SetTop(mark, top);
             Canvas.SetLeft(mark, 0);
 
             int capturedIndex = ownerIndex;
@@ -815,6 +837,43 @@ public partial class MainWindowControl : UserControl, IDisposable
             TelescopeSearchControl.FocusInput();
             e.Handled = true;
         }
+    }
+
+    /// <summary>
+    /// Toggles the checkbox of the focused row from the keyboard. The checkbox is hidden
+    /// until the row is hovered, so there is no way to tab to it.
+    /// </summary>
+    private void ResourceTreeView_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Space || Keyboard.Modifiers != ModifierKeys.None)
+            return;
+
+        if (FindRowContainer(e.OriginalSource as DependencyObject)?.DataContext is not ResourceNode node)
+            return;
+
+        if (node.Type == ResourceNodeType.Empty || node.Type == ResourceNodeType.Error)
+            return;
+
+        node.IsChecked = node.IsChecked != true;
+        e.Handled = true;
+    }
+
+    private static TreeViewItem FindRowContainer(DependencyObject source)
+    {
+        for (DependencyObject current = source; current != null; current = ParentOf(current))
+        {
+            if (current is TreeViewItem container)
+                return container;
+        }
+
+        return null;
+    }
+
+    private static DependencyObject ParentOf(DependencyObject child)
+    {
+        return child is Visual || child is System.Windows.Media.Media3D.Visual3D
+            ? VisualTreeHelper.GetParent(child)
+            : LogicalTreeHelper.GetParent(child);
     }
 
     private void ConfigurationTextEditor_TextChanged(object sender, EventArgs e) => RefreshMatchMarks();
@@ -1002,6 +1061,8 @@ public partial class MainWindowControl : UserControl, IDisposable
                 await ViewModel.OnLoadedAsync(null);
             }
 
+            await RestoreSearchMarksAsync();
+
             return;
         }
 
@@ -1116,11 +1177,26 @@ public partial class MainWindowControl : UserControl, IDisposable
 
     #endregion
 
-    private void SearchControl_SearchStarted(object sender, string e)
+    /// <summary>
+    /// Repaints the match marks and the editor highlights that the unload dropped.
+    /// The tool window is unloaded and loaded again on every auto-hide toggle and re-dock,
+    /// and nothing else asks for the scan: neither the search text nor the selection changed.
+    /// </summary>
+    private async Task RestoreSearchMarksAsync()
     {
-        if (ViewModel is null)
+        if (_isDisposed)
             return;
 
-        ViewModel.RefreshSelected();
+        try
+        {
+            // a cache miss waits out the debounce and rescans; an empty search only clears
+            RefreshMatchMarks();
+            await RefreshTagMatchMarksAsync(() => !_isDisposed);
+            await RefreshEnvMatchMarksAsync(() => !_isDisposed);
+        }
+        catch (Exception ex)
+        {
+            ex.LogAsync().Forget();
+        }
     }
 }

@@ -10,11 +10,18 @@
 
   <ItemGroup>
     <!-- The extension project is a Visual Studio VSIX and does not build on CI.
-         These sources are the copy path, compiled here so the menu timing can run. -->
+         These sources are the copy path, compiled here so the menu timing can run;
+         the highlight control is compiled here for the same reason: its behaviour is
+         WPF's treatment of a bound TextBlock and needs a real dispatcher. -->
+    <Compile Include="..\..\Core\Constants.cs" Link="Constants.cs" />
+    <Compile Include="..\..\Core\Controls\HighlightableTextBlock.cs" Link="Core\Controls\HighlightableTextBlock.cs" />
+    <Compile Include="..\..\Core\Converters\KeyVaultReferenceConverter.cs" Link="KeyVaultReferenceConverter.cs" />
     <Compile Include="..\..\Core\Enums\ResourceNodeType.cs" Link="ResourceNodeType.cs" />
     <Compile Include="..\..\Core\Utils\ClipboardCopy.cs" Link="ClipboardCopy.cs" />
     <Compile Include="..\..\Core\Utils\ClipboardText.cs" Link="ClipboardText.cs" />
     <Compile Include="..\..\Core\Utils\ContextMenuRow.cs" Link="ContextMenuRow.cs" />
+    <Compile Include="..\..\Core\Utils\HighlightPaintQueue.cs" Link="Core\Utils\HighlightPaintQueue.cs" />
+    <Compile Include="..\..\Core\Utils\KeyVaultReference.cs" Link="KeyVaultReference.cs" />
     <Compile Include="..\..\Core\Behaviors\ContextMenuBehavior.cs" Link="ContextMenuBehavior.cs" />
     <Compile Include="..\..\Core\Behaviors\ListRowCopy.cs" Link="ListRowCopy.cs" />
   </ItemGroup>

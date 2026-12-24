@@ -278,14 +278,13 @@ internal class ResourceNode : ViewModelBase, IClipboardTreeNode
         get => _isSelected;
         set
         {
-            _isSelected = value;
-            RaisePropertyChanged();
-            RaisePropertyChanged(nameof(IsChecked));
+            if (!SelectSelfAndChildren(value))
+                return;
 
-            // the parent checkbox state is derived from the children
-            ParentNode?.RaisePropertyChanged(nameof(IsChecked));
-
-            ApplySelectionToChildren();
+            // the checkbox state of every ancestor is derived from its children; raised
+            // once here, after the cascade, so each ancestor is read a single time
+            for (ResourceNode ancestor = ParentNode; ancestor != null; ancestor = ancestor.ParentNode)
+                ancestor.RaisePropertyChanged(nameof(IsChecked));
         }
     }
 
@@ -519,7 +518,10 @@ internal class ResourceNode : ViewModelBase, IClipboardTreeNode
                 _loadMoreAction = loadMoreAction;
 
                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
-                ResourceNodes.Clear();
+
+                // a node without children reads as "nothing in here": say the load was
+                // cancelled and offer the retry, the same way a failed load does
+                AddRetryNode("Loading cancelled. Click to retry");
             }
             catch(Exception ex)
             {
@@ -527,11 +529,8 @@ internal class ResourceNode : ViewModelBase, IClipboardTreeNode
                 _loadMoreAction = loadMoreAction;
 
                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
-                ResourceNodes.Clear();
 
-                ResourceNode errorNode = new("Loading failed. Click to retry", ResourceNodeType.Error);
-                errorNode.ParentNode = this;
-                ResourceNodes.Add(errorNode);
+                AddRetryNode("Loading failed. Click to retry");
 
                 ex.LogAsync().Forget();
             }
@@ -541,6 +540,18 @@ internal class ResourceNode : ViewModelBase, IClipboardTreeNode
             //if(Type != ResourceNodeType.LogicApp)
             //    ResourceNodes.Add(new ResourceNode("-No items-", ResourceNodeType.Empty));
         }
+    }
+
+    /// <summary>
+    /// Replaces the loading placeholder with a retryable error node
+    /// </summary>
+    private void AddRetryNode(string text)
+    {
+        ResourceNodes.Clear();
+
+        ResourceNode errorNode = new(text, ResourceNodeType.Error);
+        errorNode.ParentNode = this;
+        ResourceNodes.Add(errorNode);
     }
 
     /// <summary>
@@ -571,7 +582,7 @@ internal class ResourceNode : ViewModelBase, IClipboardTreeNode
             ResourceNode node = nodes.Pop();
             yield return node;
             
-            if(node.ResourceNodes != null && node.ResourceNodes.Any())
+            if(node.ResourceNodes != null && node.ResourceNodes.Count > 0)
                 foreach (var n in node.ResourceNodes)
                 {
                     if (predicate is null)
@@ -593,17 +604,29 @@ internal class ResourceNode : ViewModelBase, IClipboardTreeNode
     }
 
     /// <summary>
-    /// Applies the current value of <see cref="IsSelected"/> to all children-nodes
+    /// Sets <see cref="IsSelected"/> on this node and cascades it to the children.
+    /// The children do not notify this node back: <see cref="IsChecked"/> is derived
+    /// from the children and costs a walk of the subtree, so it is raised once here,
+    /// after the cascade, instead of once per child
     /// </summary>
-    private void ApplySelectionToChildren()
+    /// <returns>false when the value did not change</returns>
+    private bool SelectSelfAndChildren(bool value)
     {
-        if (ResourceNodes != null && ResourceNodes.Any())
+        if (_isSelected == value)
+            return false;
+
+        _isSelected = value;
+        RaisePropertyChanged();
+
+        if (ResourceNodes != null && ResourceNodes.Count > 0)
         {
             foreach (ResourceNode node in ResourceNodes)
-            {
-                node.IsSelected = IsSelected;
-            }
+                node.SelectSelfAndChildren(value);
         }
+
+        // once, with the children in place: the derived state is read as of now
+        RaisePropertyChanged(nameof(IsChecked));
+        return true;
     }
 
     /// <summary>

@@ -1,6 +1,7 @@
 ﻿using Cats.Telescope.VsExtension.Core;
 using Cats.Telescope.VsExtension.Core.Utils;
 using System;
+using System.Collections.Generic;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
@@ -184,13 +185,13 @@ internal class HighlightableTextBlock
         SetPaintingText(textblock, text);
         try
         {
-            if (textblock.Inlines.Count > 0 || !string.Equals(textblock.Text, text, StringComparison.Ordinal))
-                textblock.Text = text;
+            // the inlines remove the block's own Text binding, so a block that merely
+            // mirrors Text would be frozen on this paint: follow the source first. An
+            // inactive block is not about to touch its inlines and needs no binding.
+            if (GetActive(textblock) && GetSelfBound(textblock))
+                EnsureInternalTextBinding(textblock);
 
-            if (GetActive(textblock))
-                Paint(textblock, text);
-            else
-                ClearHighlight(textblock);
+            Paint(textblock, text);
         }
         finally
         {
@@ -242,6 +243,38 @@ internal class HighlightableTextBlock
     private static readonly DependencyProperty RefreshQueuedProperty =
         DependencyProperty.RegisterAttached("RefreshQueued", typeof(bool), typeof(HighlightableTextBlock), new PropertyMetadata(false));
 
+    private static bool GetHasInlines(DependencyObject obj)
+    {
+        return (bool)obj.GetValue(HasInlinesProperty);
+    }
+
+    private static void SetHasInlines(DependencyObject obj, bool value)
+    {
+        obj.SetValue(HasInlinesProperty, value);
+    }
+
+    // Using a DependencyProperty as the backing store for HasInlines.  This enables animation, styling, binding, etc...
+    private static readonly DependencyProperty HasInlinesProperty =
+        DependencyProperty.RegisterAttached("HasInlines", typeof(bool), typeof(HighlightableTextBlock), new PropertyMetadata(false));
+
+    private static bool GetSelfBound(DependencyObject obj)
+    {
+        return (bool)obj.GetValue(SelfBoundProperty);
+    }
+
+    private static void SetSelfBound(DependencyObject obj, bool value)
+    {
+        obj.SetValue(SelfBoundProperty, value);
+    }
+
+    // Using a DependencyProperty as the backing store for SelfBound.  This enables animation, styling, binding, etc...
+    // True while InternalText mirrors the block's own Text instead of following a source.
+    // The XAML loader applies {Binding} attributes after simple ones, so the brush that
+    // triggers the first Highlight can arrive before the Text binding does and a bound
+    // block starts out that way; the paint that would remove the Text binding repoints it.
+    private static readonly DependencyProperty SelfBoundProperty =
+        DependencyProperty.RegisterAttached("SelfBound", typeof(bool), typeof(HighlightableTextBlock), new PropertyMetadata(false));
+
     /// <summary>
     /// Leaves the busy state and applies a source value that arrived while the inlines were being built.
     /// </summary>
@@ -280,14 +313,29 @@ internal class HighlightableTextBlock
 
     private static void OnActiveChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-        TextBlock textBlock = d as TextBlock;
-        bool isActive = (bool)e.NewValue;
-
-        if (isActive)
-            Highlight(textBlock);
-        else
-            ClearHighlight(textBlock);
+        // Paint leaves a block whose scope was switched off plain, and a link without its match runs
+        Highlight(d);
     }
+
+    #endregion
+
+    #region Caption
+
+    public static string GetCaption(DependencyObject obj)
+    {
+        return (string)obj.GetValue(CaptionProperty);
+    }
+
+    public static void SetCaption(DependencyObject obj, string value)
+    {
+        obj.SetValue(CaptionProperty, value);
+    }
+
+    // Using a DependencyProperty as the backing store for Caption.  This enables animation, styling, binding, etc...
+    // Set on a Hyperlink together with the other properties of this class, it is what the link
+    // shows, split into match runs: the link can be highlighted and still be clicked
+    public static readonly DependencyProperty CaptionProperty =
+        DependencyProperty.RegisterAttached("Caption", typeof(string), typeof(HighlightableTextBlock), new PropertyMetadata(null, Refresh));
 
     #endregion
 
@@ -312,7 +360,37 @@ internal class HighlightableTextBlock
 
     private static void Refresh(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-        Highlight(d as TextBlock);
+        Highlight(d);
+    }
+
+    /// <summary>
+    /// Repaints the target of a changed property: a block follows its Text, a hyperlink its caption
+    /// </summary>
+    private static void Highlight(DependencyObject target)
+    {
+        if (target is TextBlock textblock)
+            Highlight(textblock);
+        else if (target is Hyperlink hyperlink)
+            Highlight(hyperlink);
+    }
+
+    /// <summary>
+    /// Writes the caption of <paramref name="link"/> with match runs, or as plain text. The
+    /// link is rebuilt as a whole, so it needs none of the care a block takes: nothing of it is
+    /// bound to the text it shows, and the link itself, its command included, stays in place
+    /// </summary>
+    private static void Highlight(Hyperlink link)
+    {
+        string text = GetCaption(link) ?? string.Empty;
+        string[] matches = SplitMatches(link, text);
+
+        link.Inlines.Clear();
+
+        if (matches == null && text.Length == 0)
+            return;
+
+        foreach (Inline inline in MatchRuns(link, matches ?? new[] { text }))
+            link.Inlines.Add(inline);
     }
 
     private static void Highlight(TextBlock textblock)
@@ -320,16 +398,11 @@ internal class HighlightableTextBlock
         if (textblock == null || GetIsBusy(textblock))
             return;
 
-        // an inactive block must drop inlines from a previous name; returning here
-        // used to leave that name on screen after the binding had already moved on
-        if (!GetActive(textblock))
-        {
-            ClearHighlight(textblock);
-            return;
-        }
-
-        bool hadInternalBinding = textblock.GetBindingExpression(HighlightableTextBlock.InternalTextProperty) != null;
-        EnsureInternalTextBinding(textblock);
+        // Paint leaves an inactive block plain: it only drops inlines left from a name
+        // that was highlighted while the block was still active. Nothing is bound for it -
+        // an inactive row shows its value through its own, untouched, Text binding.
+        if (GetActive(textblock))
+            EnsureInternalTextBinding(textblock);
 
         if (GetIsBusy(textblock))
             return;
@@ -337,30 +410,36 @@ internal class HighlightableTextBlock
         // A newly installed binding already pushed its value through OnInternalTextChanged
         // when that value changed, and that pass built the inlines. Refresh an existing
         // binding, and paint a stored value that did not raise.
-        if (hadInternalBinding
-            || (textblock.Inlines.Count == 0 && !string.IsNullOrEmpty(textblock.Text)))
-        {
-            ApplyInternalText(textblock, textblock.Text);
-        }
+        ApplyInternalText(textblock, BoundText(textblock));
     }
 
     private static void EnsureInternalTextBinding(TextBlock textblock)
     {
-        if (textblock.GetBindingExpression(HighlightableTextBlock.InternalTextProperty) != null)
-            return;
-
         var textBinding = textblock.GetBindingExpression(TextBlock.TextProperty);
+        bool hasInternalBinding = textblock.GetBindingExpression(HighlightableTextBlock.InternalTextProperty) != null;
 
         if (textBinding != null)
         {
-            textblock.SetBinding(HighlightableTextBlock.InternalTextProperty, textBinding.ParentBindingBase);
+            // InternalText follows the binding's source, never Text: the first inline
+            // mutation removes the Text binding, so a block that mirrors Text stops
+            // updating after its first paint - it kept the previous resource's name
+            if (!hasInternalBinding || GetSelfBound(textblock))
+            {
+                textblock.SetBinding(HighlightableTextBlock.InternalTextProperty, textBinding.ParentBindingBase);
+                SetSelfBound(textblock, false);
+            }
+
             return;
         }
+
+        if (hasInternalBinding)
+            return;
 
         // no Text binding: a one-shot self-binding delivers the change notifications
         // through the binding engine instead of the DependencyPropertyDescriptor,
         // whose static table roots the TextBlock until an Unloaded that is not
         // guaranteed to fire
+        SetSelfBound(textblock, true);
         textblock.SetBinding(HighlightableTextBlock.InternalTextProperty, new Binding(nameof(TextBlock.Text))
         {
             Source = textblock,
@@ -369,30 +448,99 @@ internal class HighlightableTextBlock
     }
 
     /// <summary>
-    /// Writes <paramref name="text"/> with match runs. The caller owns <see cref="IsBusyProperty"/>
+    /// The text the block is bound to. Text still reads as the previous resource while its
+    /// inlines are on screen, so a block that follows a source is read through InternalText.
+    /// </summary>
+    private static string BoundText(TextBlock textblock)
+    {
+        return textblock.GetBindingExpression(HighlightableTextBlock.InternalTextProperty) != null
+            ? GetInternalText(textblock)
+            : textblock.Text;
+    }
+
+    /// <summary>
+    /// Writes <paramref name="text"/> with match runs, or as plain text when highlighting
+    /// is off, the text is empty or nothing matches. The caller owns <see cref="IsBusyProperty"/>
     /// and always leaves it in a finally, including when the regex rejects the pattern.
     /// </summary>
     private static void Paint(TextBlock textblock, string text)
     {
-        if (string.IsNullOrEmpty(text))
+        string[] matches = SplitMatches(textblock, text);
+
+        if (matches == null)
         {
-            textblock.Inlines.Clear();
-            textblock.SetCurrentValue(TextBlock.TextProperty, string.Empty);
+            ShowPlain(textblock, text);
             return;
         }
 
-        var toHighlight = GetHightlightText(textblock);
+        // flagged first: a paint that stops halfway is still stripped by the next plain one
+        SetHasInlines(textblock, true);
+        textblock.Inlines.Clear();
 
-        if (string.IsNullOrEmpty(toHighlight))
+        foreach (Inline inline in MatchRuns(textblock, matches))
+            textblock.Inlines.Add(inline);
+    }
+
+    /// <summary>
+    /// The parts of a text split by <see cref="SplitMatches"/> as inlines: a match carries the
+    /// highlight brushes and the emphasis set on <paramref name="target"/>, the rest is plain
+    /// </summary>
+    private static IEnumerable<Inline> MatchRuns(DependencyObject target, string[] matches)
+    {
+        string toHighlight = GetHightlightText(target);
+        var highlightBrush = GetHighlightBrush(target);
+        var highlightTextBrush = GetHighlightTextBrush(target);
+
+        foreach (var subString in matches)
         {
-            textblock.Inlines.Clear();
-            textblock.SetCurrentValue(TextBlock.TextProperty, text);
-            return;
+            if (string.Compare(subString, toHighlight, true) != 0)
+            {
+                yield return new Run(subString);
+
+                continue;
+            }
+
+            var formattedText = new Run(subString)
+            {
+                Background = highlightBrush,
+                Foreground = highlightTextBrush,
+            };
+
+            if (GetBold(target))
+            {
+                formattedText.FontWeight = FontWeights.Bold;
+            }
+
+            if (GetItalic(target))
+            {
+                formattedText.FontStyle = FontStyles.Italic;
+            }
+
+            if (GetUnderline(target))
+            {
+                formattedText.TextDecorations.Add(TextDecorations.Underline);
+            }
+
+            yield return formattedText;
         }
+    }
+
+    /// <summary>
+    /// Splits <paramref name="text"/> for <see cref="Paint"/>.
+    /// </summary>
+    /// <returns>
+    /// The text split into plain and match parts, or null when there is nothing to emphasize.
+    /// </returns>
+    private static string[] SplitMatches(DependencyObject target, string text)
+    {
+        string toHighlight = GetActive(target) ? GetHightlightText(target) : null;
+
+        if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(toHighlight))
+            return null;
 
         RegexOptions regexOptions = RegexOptions.None;
 
-        if (!GetCaseSensitive(textblock))
+        if (!GetCaseSensitive(target))
             regexOptions ^= RegexOptions.IgnoreCase;
 
         string[] matches;
@@ -409,71 +557,42 @@ internal class HighlightableTextBlock
         }
         catch (RegexMatchTimeoutException)
         {
-            textblock.Inlines.Clear();
-            textblock.SetCurrentValue(TextBlock.TextProperty, text);
-            return;
+            return null;
         }
         catch (ArgumentException)
         {
-            textblock.Inlines.Clear();
-            textblock.SetCurrentValue(TextBlock.TextProperty, text);
-            return;
+            return null;
         }
 
-        textblock.Inlines.Clear();
-
-        var highlightBrush = GetHighlightBrush(textblock);
-        var highlightTextBrush = GetHighlightTextBrush(textblock);
-
-        foreach (var subString in matches)
-        {
-            if (string.Compare(subString, toHighlight, true) == 0)
-            {
-                var formattedText = new Run(subString)
-                {
-                    Background = highlightBrush,
-                    Foreground = highlightTextBrush,
-                };
-
-                if (GetBold(textblock))
-                {
-                    formattedText.FontWeight = FontWeights.Bold;
-                }
-
-                if (GetItalic(textblock))
-                {
-                    formattedText.FontStyle = FontStyles.Italic;
-                }
-
-                if (GetUnderline(textblock))
-                {
-                    formattedText.TextDecorations.Add(TextDecorations.Underline);
-                }
-
-                textblock.Inlines.Add(formattedText);
-            }
-            else
-            {
-                textblock.Inlines.Add(subString);
-            }
-        }
+        // the parts are told apart in Paint the same way
+        return Array.Exists(matches, subString => string.Compare(subString, toHighlight, true) == 0)
+            ? matches
+            : null;
     }
 
-    private static void ClearHighlight(TextBlock textBlock)
+    /// <summary>
+    /// Shows <paramref name="text"/> without match runs. A block that shows it already is
+    /// left alone: WPF answers any inline mutation by replacing a bound Text with plain
+    /// content, which removes the binding. An inactive row that was never touched keeps
+    /// showing its value through that binding.
+    /// </summary>
+    private static void ShowPlain(TextBlock textblock, string text)
     {
-        if (textBlock == null)
+        if (text == null)
+            text = string.Empty;
+
+        if (!GetHasInlines(textblock) && string.Equals(textblock.Text, text, StringComparison.Ordinal))
             return;
 
-        // prefer the bound source over Text, which still reads as the previous
-        // resource while its inlines are on screen
-        string text = GetInternalText(textBlock);
-        if (string.IsNullOrEmpty(text))
-            text = textBlock.Text;
+        SetHasInlines(textblock, false);
+        textblock.Inlines.Clear();
 
-        textBlock.Inlines.Clear();
-
-        if (!string.Equals(textBlock.Text, text, StringComparison.Ordinal))
-            textBlock.SetCurrentValue(TextBlock.TextProperty, text);
+        // Text is written through an empty value: until a block has formatted once (a
+        // collapsed pane, a row just created) Text keeps the old value after its content
+        // was cleared, so comparing would skip the write and leave the block empty.
+        // SetCurrentValue, unlike a direct assignment, keeps whatever binding is left.
+        textblock.SetCurrentValue(TextBlock.TextProperty, string.Empty);
+        textblock.SetCurrentValue(TextBlock.TextProperty, text);
     }
 
     #endregion

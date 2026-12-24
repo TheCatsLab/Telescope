@@ -82,6 +82,10 @@ export class SearchController {
     private indexLoaded = false;
     private indexPromise: Promise<ResourceNode[]> | undefined;
 
+    // the QuickPicks waiting for the batches of the build in flight; a build serves all of
+    // them, so a second search opened during a build streams in as well
+    private readonly indexBatchListeners = new Set<(batch: ResourceNode[]) => void>();
+
     // bumped by invalidate(): an index build in flight must not write its result into
     // the cache after the cache was forgotten, or Refresh would leave a stale index
     private indexEpoch = 0;
@@ -193,6 +197,16 @@ export class SearchController {
             quickPick.placeholder = `Search across ${currentIndex().length} loaded resources…`;
         };
 
+        // every batch of the index build streams into this pick while it is open
+        const onBatch = (): void => {
+            if (disposed) {
+                return;
+            }
+
+            updateCount();
+            refilter();
+        };
+
         let accepted = false;
 
         quickPick.onDidChangeValue(refilter);
@@ -267,6 +281,8 @@ export class SearchController {
 
             quickPick.dispose();
 
+            this.indexBatchListeners.delete(onBatch);
+
             if (this.treeFilterTimer) {
                 clearTimeout(this.treeFilterTimer);
                 this.treeFilterTimer = undefined;
@@ -289,13 +305,7 @@ export class SearchController {
         quickPick.busy = true;
         quickPick.show();
 
-        void this.ensureIndex(() => {
-            if (disposed) {
-                return;
-            }
-            updateCount();
-            refilter();
-        })
+        void this.ensureIndex(onBatch)
             .then(() => {
                 if (disposed) {
                     return;
@@ -328,29 +338,42 @@ export class SearchController {
             return this.index;
         }
 
+        if (onBatch) {
+            this.indexBatchListeners.add(onBatch);
+        }
+
         if (this.indexPromise) {
+            // the build in flight streams its batches to this caller as well
             return this.indexPromise;
         }
 
-        const build = this.buildIndex(onBatch);
+        const build = this.buildIndex();
         this.indexPromise = build;
         // a finished build clears only its own memo, never a newer one
         build.finally(() => {
             if (this.indexPromise === build) {
                 this.indexPromise = undefined;
+                this.indexBatchListeners.clear();
             }
         }).catch(() => undefined);
 
         return build;
     }
 
+    /** Streams a batch of the build in flight to every QuickPick waiting for it */
+    private notifyIndexBatch(batch: ResourceNode[]): void {
+        for (const listener of this.indexBatchListeners) {
+            listener(batch);
+        }
+    }
+
     /**
      * Loads the whole resource tree through the tree provider, so the index
      * nodes are the real tree nodes: search results can be revealed directly.
      * Subscriptions and resource groups load in parallel pools; every loaded
-     * group is streamed to the QuickPick via {@link onBatch}.
+     * group is streamed to the waiting QuickPicks via the index batch listeners.
      */
-    private async buildIndex(onBatch?: (batch: ResourceNode[]) => void): Promise<ResourceNode[]> {
+    private async buildIndex(): Promise<ResourceNode[]> {
         const epoch = this.indexEpoch;
         const cancellation = this.service.loadingCancellation;
         let superseded = false;
@@ -398,8 +421,9 @@ export class SearchController {
                 if (fresh.length === 0) {
                     return;
                 }
+
                 leaves.push(...fresh);
-                onBatch?.(fresh);
+                this.notifyIndexBatch(fresh);
                 this.treeView.message = `${leaves.length} resources loaded…`;
             };
 
@@ -526,6 +550,16 @@ export class SearchController {
 
     private applyFilter(quickPick: vscode.QuickPick<SearchItem>, index: ResourceNode[], state: SearchState): void {
         const filter = this.currentFilter(quickPick.value, state);
+
+        // the "too complex" notice of an earlier query must not outlive that query:
+        // no other path rewrites the placeholder while the index is complete
+        if (quickPick.placeholder === PATTERN_TOO_COMPLEX) {
+            quickPick.placeholder = `Search across ${index.length} loaded resources…`;
+        }
+
+        if (this.treeView.message === PATTERN_TOO_COMPLEX) {
+            this.treeView.message = undefined;
+        }
 
         if (!filter) {
             if (index.length === 0) {
