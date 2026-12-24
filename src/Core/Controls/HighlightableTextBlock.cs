@@ -1,6 +1,7 @@
 ﻿using Cats.Telescope.VsExtension.Core;
 using Cats.Telescope.VsExtension.Core.Utils;
 using System;
+using System.Collections.Generic;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
@@ -312,9 +313,29 @@ internal class HighlightableTextBlock
 
     private static void OnActiveChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-        // Paint leaves a block whose scope was switched off plain
-        Highlight(d as TextBlock);
+        // Paint leaves a block whose scope was switched off plain, and a link without its match runs
+        Highlight(d);
     }
+
+    #endregion
+
+    #region Caption
+
+    public static string GetCaption(DependencyObject obj)
+    {
+        return (string)obj.GetValue(CaptionProperty);
+    }
+
+    public static void SetCaption(DependencyObject obj, string value)
+    {
+        obj.SetValue(CaptionProperty, value);
+    }
+
+    // Using a DependencyProperty as the backing store for Caption.  This enables animation, styling, binding, etc...
+    // Set on a Hyperlink together with the other properties of this class, it is what the link
+    // shows, split into match runs: the link can be highlighted and still be clicked
+    public static readonly DependencyProperty CaptionProperty =
+        DependencyProperty.RegisterAttached("Caption", typeof(string), typeof(HighlightableTextBlock), new PropertyMetadata(null, Refresh));
 
     #endregion
 
@@ -339,7 +360,37 @@ internal class HighlightableTextBlock
 
     private static void Refresh(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-        Highlight(d as TextBlock);
+        Highlight(d);
+    }
+
+    /// <summary>
+    /// Repaints the target of a changed property: a block follows its Text, a hyperlink its caption
+    /// </summary>
+    private static void Highlight(DependencyObject target)
+    {
+        if (target is TextBlock textblock)
+            Highlight(textblock);
+        else if (target is Hyperlink hyperlink)
+            Highlight(hyperlink);
+    }
+
+    /// <summary>
+    /// Writes the caption of <paramref name="link"/> with match runs, or as plain text. The
+    /// link is rebuilt as a whole, so it needs none of the care a block takes: nothing of it is
+    /// bound to the text it shows, and the link itself, its command included, stays in place
+    /// </summary>
+    private static void Highlight(Hyperlink link)
+    {
+        string text = GetCaption(link) ?? string.Empty;
+        string[] matches = SplitMatches(link, text);
+
+        link.Inlines.Clear();
+
+        if (matches == null && text.Length == 0)
+            return;
+
+        foreach (Inline inline in MatchRuns(link, matches ?? new[] { text }))
+            link.Inlines.Add(inline);
     }
 
     private static void Highlight(TextBlock textblock)
@@ -426,41 +477,51 @@ internal class HighlightableTextBlock
         SetHasInlines(textblock, true);
         textblock.Inlines.Clear();
 
-        string toHighlight = GetHightlightText(textblock);
-        var highlightBrush = GetHighlightBrush(textblock);
-        var highlightTextBrush = GetHighlightTextBrush(textblock);
+        foreach (Inline inline in MatchRuns(textblock, matches))
+            textblock.Inlines.Add(inline);
+    }
+
+    /// <summary>
+    /// The parts of a text split by <see cref="SplitMatches"/> as inlines: a match carries the
+    /// highlight brushes and the emphasis set on <paramref name="target"/>, the rest is plain
+    /// </summary>
+    private static IEnumerable<Inline> MatchRuns(DependencyObject target, string[] matches)
+    {
+        string toHighlight = GetHightlightText(target);
+        var highlightBrush = GetHighlightBrush(target);
+        var highlightTextBrush = GetHighlightTextBrush(target);
 
         foreach (var subString in matches)
         {
-            if (string.Compare(subString, toHighlight, true) == 0)
+            if (string.Compare(subString, toHighlight, true) != 0)
             {
-                var formattedText = new Run(subString)
-                {
-                    Background = highlightBrush,
-                    Foreground = highlightTextBrush,
-                };
+                yield return new Run(subString);
 
-                if (GetBold(textblock))
-                {
-                    formattedText.FontWeight = FontWeights.Bold;
-                }
-
-                if (GetItalic(textblock))
-                {
-                    formattedText.FontStyle = FontStyles.Italic;
-                }
-
-                if (GetUnderline(textblock))
-                {
-                    formattedText.TextDecorations.Add(TextDecorations.Underline);
-                }
-
-                textblock.Inlines.Add(formattedText);
+                continue;
             }
-            else
+
+            var formattedText = new Run(subString)
             {
-                textblock.Inlines.Add(subString);
+                Background = highlightBrush,
+                Foreground = highlightTextBrush,
+            };
+
+            if (GetBold(target))
+            {
+                formattedText.FontWeight = FontWeights.Bold;
             }
+
+            if (GetItalic(target))
+            {
+                formattedText.FontStyle = FontStyles.Italic;
+            }
+
+            if (GetUnderline(target))
+            {
+                formattedText.TextDecorations.Add(TextDecorations.Underline);
+            }
+
+            yield return formattedText;
         }
     }
 
@@ -470,16 +531,16 @@ internal class HighlightableTextBlock
     /// <returns>
     /// The text split into plain and match parts, or null when there is nothing to emphasize.
     /// </returns>
-    private static string[] SplitMatches(TextBlock textblock, string text)
+    private static string[] SplitMatches(DependencyObject target, string text)
     {
-        string toHighlight = GetActive(textblock) ? GetHightlightText(textblock) : null;
+        string toHighlight = GetActive(target) ? GetHightlightText(target) : null;
 
         if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(toHighlight))
             return null;
 
         RegexOptions regexOptions = RegexOptions.None;
 
-        if (!GetCaseSensitive(textblock))
+        if (!GetCaseSensitive(target))
             regexOptions ^= RegexOptions.IgnoreCase;
 
         string[] matches;

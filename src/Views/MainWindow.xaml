@@ -1043,16 +1043,22 @@
                                             </StackPanel>
 
                                             <!-- A Key Vault reference is a pointer, not a secret: the link to the secret
-                                                 stays visible while the values are masked, so it is clear where the variable points -->
+                                                 stays visible while the values are masked, so it is clear where the variable points.
+                                                 HighlightableTextBlock writes the caption into the link split into match runs:
+                                                 with the values masked, this line is the only place a hit in the reference shows -->
                                             <TextBlock FontSize="{StaticResource NormalFontSize}"
                                                        Margin="14,0,0,0"
                                                        Visibility="{Binding Value, Converter={StaticResource KeyVaultReferenceConverter}}">
                                                 <Hyperlink Focusable="True"
                                                            ToolTip="{Binding Value, Converter={StaticResource KeyVaultReferenceConverter}, ConverterParameter=ToolTip}"
                                                            Command="{Binding Path=DataContext.OpenKeyVaultSecretCommand, ElementName=TelescopeMainWindow}"
-                                                           CommandParameter="{Binding Value}">
-                                                    <Run Text="{Binding Value, Converter={StaticResource KeyVaultReferenceConverter}, ConverterParameter=Text, Mode=OneWay}"/>
-                                                </Hyperlink>
+                                                           CommandParameter="{Binding Value}"
+                                                           controls:HighlightableTextBlock.Caption="{Binding Value, Converter={StaticResource KeyVaultReferenceConverter}, ConverterParameter=Text}"
+                                                           controls:HighlightableTextBlock.Active="{Binding Path=DataContext.SelectedFilterOptions, ElementName=TelescopeMainWindow, Converter={StaticResource EnumToBoolConverter}, ConverterParameter='ResourceEnvironmentVariableValues', UpdateSourceTrigger=PropertyChanged}"
+                                                           controls:HighlightableTextBlock.HighlightBrush="{StaticResource HighlightBrush}"
+                                                           controls:HighlightableTextBlock.HighlightTextBrush="{StaticResource HighlightTextBrush}"
+                                                           controls:HighlightableTextBlock.CaseSensitive="{Binding Path=DataContext.IsCaseSensitive, ElementName=TelescopeMainWindow, UpdateSourceTrigger=PropertyChanged}"
+                                                           controls:HighlightableTextBlock.HightlightText="{Binding Path=DataContext.SearchText, ElementName=TelescopeMainWindow}"/>
                                             </TextBlock>
                                         </StackPanel>
                                     </DataTemplate>
